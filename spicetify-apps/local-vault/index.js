@@ -116,6 +116,15 @@ function LocalVaultApp() {
   const [aiModalState, setAiModalState] = React.useState(null); // { tracks, mode }
   const [mergeModalState, setMergeModalState] = React.useState(null); // { prefillSource }
   const [artistPhotoModal, setArtistPhotoModal] = React.useState(null); // artistName string
+  const [qrTransferModal, setQrTransferModal] = React.useState(null); // { tracks, label }
+  const [lyricsModalTrack, setLyricsModalTrack] = React.useState(null);
+  const [inspectorTrack, setInspectorTrack] = React.useState(null);
+  const [showDupResolver, setShowDupResolver] = React.useState(false);
+  const [reorderAlbumId, setReorderAlbumId] = React.useState(null);
+  const [reorderTrackIds, setReorderTrackIds] = React.useState([]);
+  const [dragTrackId, setDragTrackId] = React.useState(null);
+  const [dragOverTrackId, setDragOverTrackId] = React.useState(null);
+  const [savingOrder, setSavingOrder] = React.useState(false);
   const [showSettings, setShowSettings] = React.useState(false);
   const [hostOs, setHostOs] = React.useState(() => detectClientOs());
   const osLabels = React.useMemo(() => getOsLabels(hostOs), [hostOs]);
@@ -1269,8 +1278,149 @@ function LocalVaultApp() {
     );
   }
 
+  async function handleSaveAlbumOrder(album, orderedIds) {
+    if (!orderedIds?.length) return;
+    setSavingOrder(true);
+    try {
+      const items = orderedIds.map((id, i) => {
+        const tr = tracksById.get(id);
+        return { id, track_number: i + 1, disc_number: tr?.disc_number || 1 };
+      });
+      await api("/api/tracks/reorder", {
+        method: "POST",
+        body: JSON.stringify({ items }),
+      });
+      notify(`Saved track order for "${album.name}"`);
+      setReorderAlbumId(null);
+      setReorderTrackIds([]);
+      refreshLibrary(false);
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setSavingOrder(false);
+    }
+  }
+
+  // Global keyboard shortcuts (/, Ctrl/Cmd+F, Ctrl/Cmd+V URL, Ctrl/Cmd+A, Delete, Space)
+  const shortcutRef = React.useRef(null);
+  shortcutRef.current = {
+    tab,
+    hasModal: Boolean(
+      showSettings ||
+        editingTracks ||
+        aiModalState ||
+        mergeModalState ||
+        artistPhotoModal ||
+        qrTransferModal ||
+        lyricsModalTrack ||
+        inspectorTrack ||
+        showDupResolver
+    ),
+    filteredTracks,
+    selectedTrackIds,
+    tracksById,
+    previewTrack,
+    previewAudioRef,
+    nowPlaying,
+    openSearch: () => {
+      setSearchOpen(true);
+      setTimeout(() => searchInputRef.current?.focus(), 0);
+    },
+    selectAllVisible: () => {
+      setSelectMode(true);
+      setSelectedTrackIds(filteredTracks.map((t) => t.id));
+    },
+    deleteSelected: () => {
+      const objs = selectedTrackIds.map((id) => tracksById.get(id)).filter(Boolean);
+      if (objs.length) handleDeleteTracks(objs);
+    },
+    inspectUrl: (u) => {
+      navigateVault({ tab: "download" });
+      setPendingUrl(u);
+    },
+    playSelected: (t) => handlePlayTrack(t, filteredTracks),
+  };
+
+  React.useEffect(() => {
+    const isEditableTarget = (el) => {
+      if (!el) return false;
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      return Boolean(el.isContentEditable || el.closest?.('[contenteditable="true"]'));
+    };
+
+    const onKeyDown = (e) => {
+      const s = shortcutRef.current;
+      if (!s || s.hasModal || isEditableTarget(e.target)) return;
+      const mod = e.metaKey || e.ctrlKey;
+
+      // "/" or Ctrl/Cmd+F -> open library search
+      if ((e.key === "/" && !mod && !e.altKey) || (mod && e.key.toLowerCase() === "f")) {
+        if (s.tab !== "download" && s.tab !== "folders") {
+          e.preventDefault();
+          s.openSearch();
+        }
+        return;
+      }
+
+      // Ctrl/Cmd+A -> select all visible tracks on Tracks tab
+      if (mod && e.key.toLowerCase() === "a" && s.tab === "tracks" && s.filteredTracks.length > 0) {
+        e.preventDefault();
+        s.selectAllVisible();
+        return;
+      }
+
+      // Delete -> move selected tracks to Trash/Recycle Bin
+      if (e.key === "Delete" && !mod && s.selectedTrackIds.length > 0) {
+        e.preventDefault();
+        s.deleteSelected();
+        return;
+      }
+
+      // Space -> toggle Local Preview player (or play first selected track)
+      if (e.code === "Space" && !mod && !e.altKey) {
+        if (s.previewTrack && s.previewAudioRef.current) {
+          e.preventDefault();
+          if (s.previewAudioRef.current.paused) {
+            s.previewAudioRef.current.play?.().catch?.(() => {});
+          } else {
+            s.previewAudioRef.current.pause();
+          }
+          return;
+        }
+        if (s.selectedTrackIds.length === 1) {
+          const tr = s.tracksById.get(s.selectedTrackIds[0]);
+          if (tr) {
+            e.preventDefault();
+            s.playSelected(tr);
+          }
+        }
+      }
+    };
+
+    const onPaste = (e) => {
+      const s = shortcutRef.current;
+      if (!s || s.hasModal || isEditableTarget(e.target)) return;
+      const pasted = (e.clipboardData?.getData("text/plain") || "").trim();
+      if (pasted && SUPPORTED_MUSIC_URL_RE.test(pasted)) {
+        e.preventDefault();
+        s.inspectUrl(pasted);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("paste", onPaste);
+    };
+  }, []);
+
   // Native Spotify-Style Track Table (# Play-on-hover, clickable columns, right-click & ... menus)
-  function renderTrackTable(tracksList, { sortable = true, hideAlbumColumn = false } = {}) {
+  function renderTrackTable(
+    tracksList,
+    { sortable = true, hideAlbumColumn = false, showDiscDividers = false, reorderable = false, onReorderDrop = null } = {}
+  ) {
     if (!tracksList.length) {
       return renderEmptyState("tracks");
     }
@@ -1356,39 +1506,89 @@ function LocalVaultApp() {
           : h("span", { className: "lv-col-dur" }, h(Icon, { name: "clock", size: 13 })),
         h("span", null, "")
       ),
-      tracksList.map((t, index) => {
-        const spItem = resolvedByTrackId.get(t.id) || null;
-        const isPreviewCurrent = Boolean(previewTrack && previewTrack.id === t.id);
-        const isSpotifyCurrent = Boolean(
-          spItem &&
-            (nowPlaying.uri === spItem.uri ||
-              (spItem.altSynced && nowPlaying.uri === spItem.altSynced.uri) ||
-              (spItem.importedItem &&
-                (nowPlaying.uri === spItem.importedItem.uri || nowPlaying.uri === spItem.importedItem.episodeUri)))
-        );
-        const isCurrent = isSpotifyCurrent || isPreviewCurrent;
-        const isPlayingThis = Boolean((isSpotifyCurrent && nowPlaying.isPlaying) || (isPreviewCurrent && previewPlaying));
-        return h(TrackRow, {
-          key: t.id,
-          t,
-          index,
-          spReady: Boolean(spItem),
-          isImported: Boolean(spItem?.isImported),
-          cloudImportAvailable,
-          folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
-          hideAlbumColumn,
-          uploadJob: uploadJobByTrackId.get(t.id) || null,
-          isCurrent,
-          isPlayingThis,
-          isSelected: selectedIdSet.has(t.id),
-          menuOpen: contextMenuTrackIdSet.has(t.id),
-          showCheck,
-          showDupBadge,
-          selectMode,
-          actionsRef: rowActionsRef,
-          tracksListRef: activeTracksListRef,
+      (() => {
+        const distinctDiscs = showDiscDividers
+          ? Array.from(new Set(tracksList.map((tr) => Number(tr.disc_number) || 1)))
+          : [];
+        const useDiscHeaders = distinctDiscs.length > 1;
+        let lastDisc = null;
+        const nodes = [];
+
+        tracksList.forEach((t, index) => {
+          const curDisc = Number(t.disc_number) || 1;
+          if (useDiscHeaders && curDisc !== lastDisc) {
+            lastDisc = curDisc;
+            nodes.push(
+              h(
+                "div",
+                { key: `disc-hdr-${curDisc}`, className: "lv-disc-divider" },
+                h(Icon, { name: "album", size: 13 }),
+                `Disc ${curDisc}`
+              )
+            );
+          }
+          const spItem = resolvedByTrackId.get(t.id) || null;
+          const isPreviewCurrent = Boolean(previewTrack && previewTrack.id === t.id);
+          const isSpotifyCurrent = Boolean(
+            spItem &&
+              (nowPlaying.uri === spItem.uri ||
+                (spItem.altSynced && nowPlaying.uri === spItem.altSynced.uri) ||
+                (spItem.importedItem &&
+                  (nowPlaying.uri === spItem.importedItem.uri || nowPlaying.uri === spItem.importedItem.episodeUri)))
+          );
+          const isCurrent = isSpotifyCurrent || isPreviewCurrent;
+          const isPlayingThis = Boolean((isSpotifyCurrent && nowPlaying.isPlaying) || (isPreviewCurrent && previewPlaying));
+          nodes.push(
+            h(TrackRow, {
+              key: t.id,
+              t,
+              index,
+              spReady: Boolean(spItem),
+              isImported: Boolean(spItem?.isImported),
+              cloudImportAvailable,
+              folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
+              hideAlbumColumn,
+              reorderable,
+              isDragTarget: reorderable && dragOverTrackId === t.id && dragTrackId !== t.id,
+              onDragStartRow: (e, id) => {
+                setDragTrackId(id);
+                try {
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", id);
+                } catch {}
+              },
+              onDragOverRow: (e, id) => {
+                e.preventDefault();
+                if (dragOverTrackId !== id) setDragOverTrackId(id);
+              },
+              onDropRow: (e, targetId) => {
+                e.preventDefault();
+                const srcId = dragTrackId || e.dataTransfer?.getData?.("text/plain");
+                setDragTrackId(null);
+                setDragOverTrackId(null);
+                if (srcId && targetId && srcId !== targetId) {
+                  onReorderDrop?.(srcId, targetId);
+                }
+              },
+              onDragEndRow: () => {
+                setDragTrackId(null);
+                setDragOverTrackId(null);
+              },
+              uploadJob: uploadJobByTrackId.get(t.id) || null,
+              isCurrent,
+              isPlayingThis,
+              isSelected: selectedIdSet.has(t.id),
+              menuOpen: contextMenuTrackIdSet.has(t.id),
+              showCheck,
+              showDupBadge,
+              selectMode,
+              actionsRef: rowActionsRef,
+              tracksListRef: activeTracksListRef,
+            })
+          );
         });
-      })
+        return nodes;
+      })()
     );
   }
 
@@ -1406,7 +1606,11 @@ function LocalVaultApp() {
               h("button", { className: "lv-btn lv-btn-sm", onClick: () => navigateVault({ tab: "albums" }) }, "Back to Albums")
             );
       }
-      const albumTracks = album.track_ids.map((id) => tracksById.get(id)).filter(Boolean);
+      const baseAlbumTracks = album.track_ids.map((id) => tracksById.get(id)).filter(Boolean);
+      const isReorderingThisAlbum = reorderAlbumId === album.id;
+      const albumTracks = isReorderingThisAlbum
+        ? reorderTrackIds.map((id) => tracksById.get(id)).filter(Boolean)
+        : baseAlbumTracks;
       const nonNativeTracks = albumTracks.filter((tr) => !tr.spotify_compatible);
       const nonNativeExts = Array.from(new Set(nonNativeTracks.map((tr) => String(tr.ext || "").toUpperCase()).filter(Boolean))).join("/");
       return h(
@@ -1499,6 +1703,26 @@ function LocalVaultApp() {
                   { key: "queue", label: "Add Album to Queue", icon: "queue", onClick: () => handleQueueTracks(albumTracks) },
                   { key: "playlist", label: "Add to Playlist / More…", icon: "playlistAdd", onClick: (e) => setContextMenu({ tracks: albumTracks, x: e?.clientX || 260, y: e?.clientY || 240, contextTracks: albumTracks }) },
                   { key: "edit", label: "Edit Album Tags & Cover", icon: "edit", onClick: () => setEditingTracks({ mode: "batch", tracks: albumTracks }) },
+                  {
+                    key: "reorder",
+                    label: isReorderingThisAlbum ? "Cancel Reorder" : "Reorder Tracklist",
+                    icon: "grip",
+                    onClick: () => {
+                      if (isReorderingThisAlbum) {
+                        setReorderAlbumId(null);
+                        setReorderTrackIds([]);
+                      } else {
+                        setReorderAlbumId(album.id);
+                        setReorderTrackIds(baseAlbumTracks.map((t) => t.id));
+                      }
+                    },
+                  },
+                  {
+                    key: "qr",
+                    label: "Send Album to Phone (QR)",
+                    icon: "qr",
+                    onClick: () => setQrTransferModal({ tracks: albumTracks, label: album.name }),
+                  },
                   { key: "ai", label: "AI Clean Album", icon: "sparkles", onClick: () => setAiModalState({ tracks: albumTracks, mode: "selected" }) },
                   { type: "sep" },
                   {
@@ -1554,7 +1778,56 @@ function LocalVaultApp() {
               )
             )
           ),
-        renderTrackTable(albumTracks, { sortable: false, hideAlbumColumn: true })
+        isReorderingThisAlbum &&
+          h(
+            "div",
+            { className: "lv-bulk-bar" },
+            h("span", { style: { fontSize: 13, fontWeight: 600 } }, "Drag tracks to reorder — Save Order writes track numbers to disk"),
+            h(
+              "div",
+              { style: { display: "flex", gap: 6 } },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-btn lv-btn-sm lv-btn-ghost",
+                  disabled: savingOrder,
+                  onClick: () => {
+                    setReorderAlbumId(null);
+                    setReorderTrackIds([]);
+                  },
+                },
+                "Cancel"
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-btn lv-btn-sm lv-btn-primary",
+                  disabled: savingOrder,
+                  onClick: () => handleSaveAlbumOrder(album, reorderTrackIds),
+                },
+                savingOrder ? "Saving…" : "Save Order"
+              )
+            )
+          ),
+        renderTrackTable(albumTracks, {
+          sortable: false,
+          hideAlbumColumn: true,
+          showDiscDividers: !isReorderingThisAlbum,
+          reorderable: isReorderingThisAlbum,
+          onReorderDrop: (srcId, targetId) => {
+            setReorderTrackIds((prev) => {
+              const next = [...prev];
+              const fromIdx = next.indexOf(srcId);
+              const toIdx = next.indexOf(targetId);
+              if (fromIdx === -1 || toIdx === -1) return prev;
+              const [moved] = next.splice(fromIdx, 1);
+              next.splice(toIdx, 0, moved);
+              return next;
+            });
+          },
+        })
       );
     }
 
@@ -2315,6 +2588,15 @@ function LocalVaultApp() {
 
           tab === "tracks" &&
             trackFilter === "duplicates" &&
+            (stats.duplicate_count || 0) > 0 &&
+            h(
+              "button",
+              { type: "button", className: "lv-btn lv-btn-sm lv-btn-soft", onClick: () => setShowDupResolver(true) },
+              "Compare Side-by-Side"
+            ),
+
+          tab === "tracks" &&
+            trackFilter === "duplicates" &&
             (stats.redundant_duplicate_count || 0) > 0 &&
             h(
               "button",
@@ -2554,6 +2836,9 @@ function LocalVaultApp() {
       onAiTag: (tracksList) => setAiModalState({ tracks: tracksList, mode: "selected" }),
       onConvert: handleConvertToSpotify,
       onConvertBatch: handleConvertBatch,
+      onSendQr: (tracksList) => setQrTransferModal({ tracks: tracksList, label: tracksList.length === 1 ? tracksList[0].title : `${tracksList.length} Tracks` }),
+      onLyrics: (track) => setLyricsModalTrack(track),
+      onInspect: (track) => setInspectorTrack(track),
       onEdit: (tracksList) => setEditingTracks({ mode: tracksList.length > 1 ? "batch" : "single", tracks: tracksList }),
       onReveal: handleReveal,
       onDelete: handleDeleteTracks,
@@ -2598,6 +2883,44 @@ function LocalVaultApp() {
         onMerged: () => {
           checkConnection();
         },
+      }),
+
+    // Wi-Fi Send to Phone (QR Transfer) Modal
+    qrTransferModal &&
+      h(QrTransferModal, {
+        tracks: qrTransferModal.tracks,
+        label: qrTransferModal.label,
+        onClose: () => setQrTransferModal(null),
+      }),
+
+    // Synced Lyrics (.lrc) Modal
+    lyricsModalTrack &&
+      h(LyricsModal, {
+        track: lyricsModalTrack,
+        onClose: () => setLyricsModalTrack(null),
+      }),
+
+    // Track Technical Inspector Drawer
+    inspectorTrack &&
+      h(TrackInspectorModal, {
+        track: inspectorTrack,
+        spItem: resolvedByTrackId.get(inspectorTrack.id) || null,
+        osLabels,
+        onOpenLyrics: (tr) => setLyricsModalTrack(tr),
+        onReveal: handleReveal,
+        onConvert: (tr) => handleConvertToSpotify(tr, "m4a"),
+        onClose: () => setInspectorTrack(null),
+      }),
+
+    // Side-by-Side Duplicate Resolver Modal
+    showDupResolver &&
+      h(DuplicateResolverModal, {
+        library,
+        resolvedByTrackId,
+        osLabels,
+        onTrashTrack: handleDeleteTracks,
+        onTrashAllRedundant: handleTrashRedundantDuplicates,
+        onClose: () => setShowDupResolver(false),
       }),
 
     // Settings Modal

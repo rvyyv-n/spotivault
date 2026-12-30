@@ -1055,6 +1055,102 @@ def probe_audio_file(file_path: str | Path) -> dict[str, Any]:
     }
 
 
+def inspect_audio_technical(file_path: str | Path) -> dict[str, Any]:
+    """Run on-demand ffprobe inspection for Track Technical Inspector (bit depth, codec, cover dims)."""
+    path = Path(file_path)
+    out: dict[str, Any] = {
+        "exists": path.is_file(),
+        "bit_depth": 0,
+        "sample_fmt": "",
+        "codec_long_name": "",
+        "container": path.suffix.lstrip(".").upper(),
+        "artwork_width": 0,
+        "artwork_height": 0,
+        "artwork_codec": "",
+    }
+    if not path.is_file():
+        return out
+    cmd = [
+        FFPROBE_BIN,
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    try:
+        proc = run_cmd(cmd, capture_output=True, timeout=15)
+        data = json.loads(decode_process_bytes(proc.stdout) or "{}")
+    except Exception:
+        data = {}
+
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
+
+    out["container"] = str(fmt.get("format_long_name") or fmt.get("format_name") or out["container"])
+    out["codec_long_name"] = str(audio_stream.get("codec_long_name") or audio_stream.get("codec_name") or "")
+    out["sample_fmt"] = str(audio_stream.get("sample_fmt") or "")
+    raw_bits = int(audio_stream.get("bits_per_raw_sample") or audio_stream.get("bits_per_sample") or 0)
+    if not raw_bits and out["sample_fmt"]:
+        m_bits = re.search(r"(\d+)", out["sample_fmt"])
+        if m_bits:
+            raw_bits = int(m_bits.group(1))
+    out["bit_depth"] = raw_bits
+
+    if video_stream:
+        out["artwork_width"] = int(video_stream.get("width") or 0)
+        out["artwork_height"] = int(video_stream.get("height") or 0)
+        out["artwork_codec"] = str(video_stream.get("codec_name") or "").upper()
+    else:
+        custom_art = get_custom_artwork_path(path)
+        if custom_art.is_file():
+            dims = _read_jpeg_dimensions(custom_art)
+            if dims:
+                out["artwork_width"], out["artwork_height"] = dims
+                out["artwork_codec"] = "JPEG (Sidecar)"
+    return out
+
+
+def _normalize_audio_lufs_in_place(file_path: Path) -> None:
+    """Apply EBU R128 -14 LUFS loudness normalization to a freshly downloaded audio file."""
+    ext = file_path.suffix.lower().lstrip(".")
+    tmp_out = file_path.with_name(f".{file_path.stem}.lufs.{ext}")
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(file_path),
+        "-map",
+        "0:a",
+        "-vn",
+        "-af",
+        "loudnorm=I=-14:TP=-1.5:LRA=11",
+    ]
+    if ext == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
+    elif ext in {"m4a", "mp4"}:
+        cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
+    elif ext == "wav":
+        cmd += ["-c:a", "pcm_s16le"]
+    elif ext == "flac":
+        cmd += ["-c:a", "flac", "-compression_level", "5"]
+    cmd += ["-map_metadata", "0", str(tmp_out)]
+    try:
+        proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            os.replace(tmp_out, file_path)
+        else:
+            tmp_out.unlink(missing_ok=True)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+
+
 def get_custom_artwork_path(file_path: str | Path) -> Path:
     """Sidecar artwork cache path for formats without attached_pic support (e.g. WAV/AIFF)."""
     key = hashlib.sha1(path_key(file_path, resolve=True).encode("utf-8")).hexdigest()[:24]
@@ -2075,6 +2171,7 @@ class DownloadJob:
     organize_by_artist_album: bool = False
     embed_artwork: bool = True
     embed_metadata: bool = True
+    normalize_lufs: bool = False
     cookie_args: list[str] = field(default_factory=list, repr=False)
     status: str = "queued"  # queued, downloading, processing, tagging, completed, error, cancelled
     progress: float = 0.0
@@ -2171,6 +2268,7 @@ class DownloadManager:
             organize_by_artist_album=bool(payload.get("organize_by_artist_album", cfg.get("organize_by_artist_album", False))),
             embed_artwork=bool(payload.get("embed_artwork", cfg.get("embed_artwork", True))),
             embed_metadata=bool(payload.get("embed_metadata", cfg.get("embed_metadata", True))),
+            normalize_lufs=bool(payload.get("normalize_lufs", cfg.get("normalize_lufs", False))),
             cookie_args=build_yt_dlp_cookie_args(cfg),
         )
         with self._lock:
@@ -2516,6 +2614,12 @@ class DownloadManager:
                     counter += 1
 
                 shutil.move(str(downloaded_file), str(dest_path))
+
+                if job.normalize_lufs:
+                    job.status = "processing"
+                    job.progress = 89.0
+                    job.message = "Normalizing loudness (-14 LUFS)…"
+                    _normalize_audio_lufs_in_place(dest_path)
 
                 # Write crisp tags + square-cropped artwork
                 if job.embed_metadata or job.embed_artwork:

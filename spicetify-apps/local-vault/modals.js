@@ -2168,3 +2168,530 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
     )
   );
 }
+
+// ---------------------------------------------------------------------------
+// Wi-Fi Send to Phone (Opt-In Ephemeral LAN QR Transfer Modal)
+// ---------------------------------------------------------------------------
+function QrTransferModal({ tracks, label, onClose }) {
+  const React = getReact();
+  const h = React.createElement;
+  const [session, setSession] = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
+  const [remaining, setRemaining] = React.useState(0);
+  const tokenRef = React.useRef(null);
+
+  React.useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setError("");
+    api("/api/transfer/create", {
+      method: "POST",
+      body: JSON.stringify({
+        track_ids: (tracks || []).map((t) => t.id),
+        label: label || (tracks?.[0]?.title || "SpotiVault"),
+        ttl_seconds: 300,
+      }),
+    })
+      .then((res) => {
+        if (disposed) {
+          if (res.token) api(`/api/transfer/${encodeURIComponent(res.token)}`, { method: "DELETE" }).catch(() => {});
+          return;
+        }
+        tokenRef.current = res.token;
+        setSession(res);
+        setRemaining(Number(res.expires_in) || 300);
+      })
+      .catch((err) => {
+        if (!disposed) setError(err.message || "Could not start Wi-Fi transfer");
+      })
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+
+    return () => {
+      disposed = true;
+      if (tokenRef.current) {
+        api(`/api/transfer/${encodeURIComponent(tokenRef.current)}`, { method: "DELETE" }).catch(() => {});
+        tokenRef.current = null;
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!session) return;
+    const timer = setInterval(() => {
+      setRemaining((r) => (r > 0 ? r - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [session]);
+
+  const qrDataUri = React.useMemo(() => {
+    if (!session?.qr_svg) return null;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(session.qr_svg)}`;
+  }, [session?.qr_svg]);
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
+      h(
+        "div",
+        { className: "lv-sheet lv-modal", style: { width: "min(440px, 94vw)" } },
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
+          h("h2", { style: { margin: 0, fontSize: 18, display: "flex", alignItems: "center", gap: 8 } }, h(Icon, { name: "qr", size: 17 }), "Send to Phone (Wi-Fi)"),
+          h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
+        ),
+        loading && h("div", { style: { padding: "36px 0", textAlign: "center", fontSize: 13, color: "var(--lv-subtext)" } }, "Preparing ephemeral transfer link…"),
+        error && h("div", { style: { padding: "16px", borderRadius: 10, background: "rgba(255,69,58,0.14)", color: "var(--lv-danger)", fontSize: 13 } }, error),
+        session &&
+          h(
+            "div",
+            { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: 12, textAlign: "center" } },
+            qrDataUri &&
+              h(
+                "div",
+                { className: "lv-qr-box" },
+                h("img", { src: qrDataUri, alt: "QR code for local Wi-Fi transfer", style: { width: 208, height: 208, display: "block" } })
+              ),
+            h("div", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 14, maxWidth: "100%" } }, session.filename),
+            h(
+              "div",
+              { style: { fontSize: 12, color: "var(--lv-subtext)" } },
+              `${plural(session.track_count, "track")} · ${formatSize(session.total_size)} · ${remaining > 0 ? `Expires in ${formatDuration(remaining)}` : "Expired"}`
+            ),
+            h(
+              "div",
+              { style: { display: "flex", gap: 6, width: "100%", alignItems: "center" } },
+              h("input", { className: "lv-input", readOnly: true, value: session.url, style: { fontSize: 11.5 } }),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-btn lv-btn-sm",
+                  onClick: () => {
+                    navigator.clipboard?.writeText?.(session.url).catch(() => {});
+                    notify("Transfer URL copied");
+                  },
+                },
+                "Copy"
+              )
+            ),
+            h(
+              "div",
+              { style: { fontSize: 11.5, color: "var(--lv-subtext)", lineHeight: 1.4 } },
+              "Scan with your phone on the same Wi-Fi network. Link closes automatically after download or when you close this dialog."
+            )
+          ),
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", marginTop: 16 } },
+          h("button", { type: "button", className: "lv-btn lv-btn-primary", onClick: onClose }, "Close & Stop Sharing")
+        )
+      )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Synced Lyrics (.lrc) Modal (LRCLIB Fetch + Local Sidecar Editor/Upload)
+// ---------------------------------------------------------------------------
+function LyricsModal({ track, onClose }) {
+  const React = getReact();
+  const h = React.createElement;
+  const [loading, setLoading] = React.useState(true);
+  const [fetching, setFetching] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [text, setText] = React.useState("");
+  const [hasSidecar, setHasSidecar] = React.useState(false);
+  const [sidecarPath, setSidecarPath] = React.useState("");
+  const [statusMsg, setStatusMsg] = React.useState("");
+  const fileRef = React.useRef(null);
+
+  React.useEffect(() => {
+    let disposed = false;
+    api(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`)
+      .then((res) => {
+        if (disposed) return;
+        setHasSidecar(Boolean(res.has_sidecar));
+        setSidecarPath(res.sidecar_path || "");
+        setText(res.synced_lyrics || res.plain_lyrics || "");
+      })
+      .catch((err) => {
+        if (!disposed) setStatusMsg(`Error: ${err.message}`);
+      })
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [track.id]);
+
+  async function handleFetchLrclib() {
+    setFetching(true);
+    setStatusMsg("");
+    try {
+      const res = await api(`/api/tracks/${encodeURIComponent(track.id)}/lyrics/fetch`, {
+        method: "POST",
+        body: JSON.stringify({ save: false }),
+      });
+      if (!res.found) {
+        setStatusMsg("No matching lyrics found on LRCLIB — you can paste or attach a local .lrc file.");
+      } else {
+        setText(res.synced_lyrics || res.plain_lyrics || "");
+        setStatusMsg(res.synced_lyrics ? "Loaded synced .lrc lyrics from LRCLIB (click Save Sidecar to keep)." : "Loaded plain lyrics from LRCLIB.");
+      }
+    } catch (err) {
+      setStatusMsg(`Error: ${err.message}`);
+    } finally {
+      setFetching(false);
+    }
+  }
+
+  async function handleSave() {
+    setSaving(true);
+    setStatusMsg("");
+    try {
+      const res = await api(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`, {
+        method: "POST",
+        body: JSON.stringify({ lyrics: text, delete_if_empty: true }),
+      });
+      setHasSidecar(Boolean(res.has_sidecar));
+      setStatusMsg(res.has_sidecar ? "Saved .lrc sidecar file next to audio." : "Removed empty .lrc sidecar.");
+      notify(res.has_sidecar ? "Lyrics .lrc saved" : "Lyrics .lrc removed");
+    } catch (err) {
+      setStatusMsg(`Error: ${err.message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleUploadFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setText(String(reader.result || ""));
+      setStatusMsg(`Loaded ${file.name} — click Save .lrc Sidecar to store next to track.`);
+    };
+    reader.readAsText(file);
+  }
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
+      h(
+        "div",
+        { className: "lv-sheet lv-modal" },
+        h("input", { ref: fileRef, type: "file", accept: ".lrc,.txt,text/plain", style: { display: "none" }, onChange: handleUploadFile }),
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 } },
+          h(
+            "div",
+            { style: { minWidth: 0 } },
+            h("h2", { style: { margin: 0, fontSize: 18, display: "flex", alignItems: "center", gap: 8 } }, h(Icon, { name: "lyrics", size: 17 }), "Lyrics (.lrc)"),
+            h("div", { className: "lv-truncate", style: { fontSize: 12.5, color: "var(--lv-subtext)", marginTop: 2 } }, `${track.title} — ${track.artist}`)
+          ),
+          h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
+        ),
+        h(
+          "div",
+          { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10, alignItems: "center" } },
+          h(
+            "button",
+            { type: "button", className: "lv-btn lv-btn-sm lv-btn-soft", disabled: fetching, onClick: handleFetchLrclib },
+            h(Icon, { name: "search", size: 13 }),
+            fetching ? "Searching LRCLIB…" : "Fetch from LRCLIB"
+          ),
+          h(
+            "button",
+            { type: "button", className: "lv-btn lv-btn-sm", onClick: () => fileRef.current?.click() },
+            h(Icon, { name: "upload", size: 13 }),
+            "Attach Local .lrc…"
+          ),
+          hasSidecar && h("span", { className: "lv-ready-pill ready" }, "Sidecar .lrc Saved")
+        ),
+        loading
+          ? h("div", { style: { padding: "24px 0", textAlign: "center", fontSize: 13, color: "var(--lv-subtext)" } }, "Loading lyrics…")
+          : h("textarea", {
+              className: "lv-input lv-lrc-editor",
+              placeholder: "[00:12.40] Paste synced LRC timestamps or plain lyrics here…",
+              value: text,
+              onChange: (e) => setText(e.target.value),
+            }),
+        sidecarPath && h("div", { className: "lv-truncate", style: { fontSize: 11, color: "var(--lv-subtext)", marginTop: 6 } }, sidecarPath),
+        statusMsg &&
+          h(
+            "div",
+            { style: { fontSize: 12, marginTop: 6, color: statusMsg.startsWith("Error") ? "var(--lv-danger)" : "var(--lv-subtext)" } },
+            statusMsg
+          ),
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 } },
+          h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: onClose }, "Close"),
+          h("button", { type: "button", className: "lv-btn lv-btn-primary", disabled: saving, onClick: handleSave }, saving ? "Saving…" : "Save .lrc Sidecar")
+        )
+      )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Track Technical Inspector Drawer (Codec, Bit Depth, Path, Cover, Spotify Match)
+// ---------------------------------------------------------------------------
+function TrackInspectorModal({ track, spItem, osLabels, onOpenLyrics, onReveal, onConvert, onClose }) {
+  const React = getReact();
+  const h = React.createElement;
+  const [data, setData] = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+
+  React.useEffect(() => {
+    let disposed = false;
+    api(`/api/tracks/${encodeURIComponent(track.id)}/inspect`)
+      .then((res) => {
+        if (!disposed) setData(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [track.id]);
+
+  const tech = data?.technical || {};
+  const paired = data?.paired_track || null;
+  const rows = [
+    ["Container / Format", `${String(track.ext || "").toUpperCase()}${tech.container ? ` (${tech.container})` : ""}`],
+    ["Audio Codec", tech.codec_long_name || track.codec || "Unknown"],
+    ["Bitrate", track.bitrate ? `${track.bitrate} kbps` : "Variable / Unknown"],
+    ["Sample Rate", track.sample_rate ? `${(track.sample_rate / 1000).toFixed(1)} kHz (${track.sample_rate} Hz)` : "Unknown"],
+    ["Bit Depth / Format", tech.bit_depth ? `${tech.bit_depth}-bit${tech.sample_fmt ? ` (${tech.sample_fmt})` : ""}` : tech.sample_fmt || "Lossy / N/A"],
+    ["Channels", track.channels ? `${track.channels} ch` : "Unknown"],
+    ["Duration & Size", `${formatDuration(track.duration)} · ${formatSize(track.size)}`],
+    ["Cover Art", tech.artwork_width ? `${tech.artwork_width} × ${tech.artwork_height} px (${tech.artwork_codec || "Embedded"})` : track.has_artwork ? "Embedded" : "None"],
+    ["Sidecar Lyrics", data?.lyrics?.has_sidecar ? "Found (.lrc)" : "None"],
+  ];
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-modal-backdrop lv-drawer-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
+      h(
+        "div",
+        { className: "lv-sheet lv-inspector-drawer" },
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
+          h("h2", { style: { margin: 0, fontSize: 17, display: "flex", alignItems: "center", gap: 7 } }, h(Icon, { name: "info", size: 16 }), "Track Inspector"),
+          h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
+        ),
+        h(
+          "div",
+          { style: { display: "flex", gap: 12, alignItems: "center", marginBottom: 16 } },
+          h("div", { className: "lv-track-thumb", style: { width: 56, height: 56, flexShrink: 0 } }, h(SafeArt, { src: track.artwork_url ? `${API_BASE}${track.artwork_url}` : null, iconSize: 22 })),
+          h(
+            "div",
+            { style: { minWidth: 0, flex: 1 } },
+            h("div", { className: "lv-truncate", style: { fontWeight: 700, fontSize: 15 } }, track.title),
+            h("div", { className: "lv-truncate", style: { fontSize: 12.5, color: "var(--lv-subtext)" } }, `${track.artist} · ${track.album || "Single"}`)
+          )
+        ),
+        loading
+          ? h("div", { style: { fontSize: 12.5, color: "var(--lv-subtext)", padding: "12px 0" } }, "Inspecting stream headers…")
+          : h(
+              "div",
+              { className: "lv-inspector-grid" },
+              rows.map(([k, v]) =>
+                h(
+                  "div",
+                  { key: k, className: "lv-inspector-row" },
+                  h("span", { className: "lv-inspector-key" }, k),
+                  h("span", { className: "lv-inspector-val" }, v)
+                )
+              )
+            ),
+        h(
+          "div",
+          { className: "lv-inspector-section" },
+          h("div", { className: "lv-inspector-sec-title" }, "File Path"),
+          h("code", { className: "lv-code", style: { display: "block", wordBreak: "break-all", fontSize: 11.5 } }, track.path),
+          h(
+            "div",
+            { style: { display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" } },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lv-btn lv-btn-sm",
+                onClick: () => {
+                  navigator.clipboard?.writeText?.(track.path).catch(() => {});
+                  notify("File path copied");
+                },
+              },
+              "Copy Path"
+            ),
+            h("button", { type: "button", className: "lv-btn lv-btn-sm", onClick: () => onReveal?.(track) }, osLabels?.revealLabel || "Show in File Manager"),
+            h("button", { type: "button", className: "lv-btn lv-btn-sm", onClick: () => { onClose(); onOpenLyrics?.(track); } }, h(Icon, { name: "lyrics", size: 12 }), "Lyrics")
+          )
+        ),
+        paired &&
+          h(
+            "div",
+            { className: "lv-inspector-section" },
+            h("div", { className: "lv-inspector-sec-title" }, "Paired Lossless Archive"),
+            h("div", { style: { fontSize: 12, color: "var(--lv-subtext)", marginBottom: 4 } }, `${String(paired.ext || "").toUpperCase()} · ${paired.bitrate || 0} kbps · ${formatSize(paired.size)}`),
+            h("code", { className: "lv-code", style: { display: "block", wordBreak: "break-all", fontSize: 11 } }, paired.path)
+          ),
+        h(
+          "div",
+          { className: "lv-inspector-section" },
+          h("div", { className: "lv-inspector-sec-title" }, "Spotify Match Diagnostics"),
+          spItem
+            ? h(
+                "div",
+                { style: { fontSize: 12, display: "flex", flexDirection: "column", gap: 4 } },
+                h("span", { className: "lv-ready-pill ready", style: { alignSelf: "flex-start" } }, spItem.isImported ? "Matched (Cloud Imported)" : `Matched (${spItem.source || "local"})`),
+                h("code", { className: "lv-code", style: { display: "block", wordBreak: "break-all", fontSize: 11 } }, spItem.uri)
+              )
+            : h(
+                "div",
+                { style: { fontSize: 12, color: "var(--lv-subtext)", display: "flex", flexDirection: "column", gap: 6 } },
+                h(
+                  "div",
+                  null,
+                  !track.spotify_compatible
+                    ? `Format .${track.ext} is not natively supported by Spotify Desktop (MP3/M4A/MP4 only).`
+                    : "Not matched in Spotify's LocalFilesAPI yet — make sure this folder is enabled in Spotify Settings → Local Files."
+                ),
+                !track.spotify_compatible &&
+                  onConvert &&
+                  h(
+                    "button",
+                    { type: "button", className: "lv-btn lv-btn-sm lv-btn-primary", style: { alignSelf: "flex-start" }, onClick: () => { onConvert(track); onClose(); } },
+                    h(Icon, { name: "convert", size: 12 }),
+                    "Convert to Spotify M4A"
+                  )
+              )
+        )
+      )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Side-by-Side Duplicate Resolver Modal
+// ---------------------------------------------------------------------------
+function DuplicateResolverModal({ library, resolvedByTrackId, osLabels, onTrashTrack, onTrashAllRedundant, onClose }) {
+  const React = getReact();
+  const h = React.createElement;
+  const groups = library?.duplicates?.groups || [];
+  const tracksById = React.useMemo(() => {
+    const m = new Map();
+    for (const t of library?.tracks || []) m.set(t.id, t);
+    return m;
+  }, [library?.tracks]);
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
+      h(
+        "div",
+        { className: "lv-sheet lv-modal lv-modal-wide" },
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 10, flexWrap: "wrap" } },
+          h(
+            "div",
+            null,
+            h("h2", { style: { margin: 0, fontSize: 19 } }, "Duplicate Resolver"),
+            h("div", { style: { fontSize: 12.5, color: "var(--lv-subtext)", marginTop: 2 } }, `${plural(groups.length, "duplicate group")} found across folders & formats`)
+          ),
+          h(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "center" } },
+            (library?.stats?.redundant_duplicate_count || 0) > 0 &&
+              h(
+                "button",
+                { type: "button", className: "lv-btn lv-btn-sm lv-btn-danger", onClick: onTrashAllRedundant },
+                h(Icon, { name: "trash", size: 13 }),
+                `${osLabels?.trashShort || "Trash"} ${library.stats.redundant_duplicate_count} Recommended`
+              ),
+            h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
+          )
+        ),
+        groups.length === 0
+          ? h("div", { className: "lv-empty", style: { padding: "32px 12px" } }, "No duplicate tracks left!")
+          : h(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: 14 } },
+              groups.map((grp, idx) => {
+                const items = (grp.track_ids || []).map((id) => tracksById.get(id)).filter(Boolean);
+                if (items.length < 2) return null;
+                return h(
+                  "div",
+                  { key: `${grp.recommended_keep_id}-${idx}`, className: "lv-dup-group" },
+                  h(
+                    "div",
+                    { style: { fontSize: 13, fontWeight: 600, marginBottom: 8 } },
+                    `${items[0].title} — ${items[0].primary_artist || items[0].artist}`
+                  ),
+                  h(
+                    "div",
+                    { className: "lv-dup-grid" },
+                    items.map((tr) => {
+                      const isRec = tr.id === grp.recommended_keep_id;
+                      const spReady = Boolean(resolvedByTrackId?.get?.(tr.id));
+                      return h(
+                        "div",
+                        { key: tr.id, className: `lv-dup-card ${isRec ? "recommended" : ""}` },
+                        h(
+                          "div",
+                          { style: { display: "flex", alignItems: "center", gap: 9, marginBottom: 8 } },
+                          h("div", { className: "lv-track-thumb", style: { width: 38, height: 38, flexShrink: 0 } }, h(SafeArt, { src: tr.artwork_url ? `${API_BASE}${tr.artwork_url}` : null, iconSize: 14 })),
+                          h(
+                            "div",
+                            { style: { flex: 1, minWidth: 0 } },
+                            h("div", { style: { display: "flex", alignItems: "center", gap: 5 } }, h("strong", { style: { fontSize: 12.5 } }, `${String(tr.ext || "").toUpperCase()} · ${tr.bitrate || 0}k`), isRec && h("span", { className: "lv-badge lv-badge-keep" }, "Keep")),
+                            h("div", { className: "lv-truncate", style: { fontSize: 11.5, color: "var(--lv-subtext)" } }, `${formatSize(tr.size)} · ${formatDuration(tr.duration)}${spReady ? " · In Spotify" : ""}`)
+                          )
+                        ),
+                        h("div", { className: "lv-truncate", title: tr.path, style: { fontSize: 11, color: "var(--lv-subtext)", marginBottom: 8 } }, tr.folder),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: `lv-btn lv-btn-sm ${isRec ? "lv-btn-ghost" : "lv-btn-danger"}`,
+                            style: { width: "100%" },
+                            onClick: () => onTrashTrack([tr]),
+                          },
+                          h(Icon, { name: "trash", size: 12 }),
+                          `Move to ${osLabels?.trashShort || "Trash"}`
+                        )
+                      );
+                    })
+                  )
+                );
+              })
+            )
+      )
+    )
+  );
+}

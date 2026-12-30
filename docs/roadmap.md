@@ -32,11 +32,11 @@ Active backlog and handoff for standalone **SpotiVault**.
 - [x] **Actionable empty states:** Distinguish an empty library (onboarding actions for Add Music and Watch Folder) from no filter/search matches (1-click Clear Filters).
 
 #### Bundle 4 — Power QoL
-- [ ] **Wi-Fi Send to Phone (QR transfer):** Opt-in temporary LAN download link + QR code on any track or album (single file or album ZIP, ephemeral token expiring after transfer/timeout).
-- [ ] **Drag-to-reorder album tracklists & multi-disc dividers:** Reorder tracks inside an album page and batch-save `track_number` tags in one click, plus Disc 1 / Disc 2 section headers.
-- [ ] **Synced lyrics (`.lrc`) support:** Fetch via LRCLIB (free, no API key, stdlib HTTP) or attach local sidecar `.lrc` files for local/unreleased tracks.
-- [ ] **Optional loudness normalization (`-14 LUFS`):** Optional `ffmpeg` loudness normalization on download/convert so leaks and YouTube rips match Spotify's streaming catalog volume.
-- [ ] **Keyboard shortcuts, Track Technical Inspector, & side-by-side Duplicate Resolver:** `/` or `Ctrl+F` search, `Ctrl+V` quick-inspect URL, `Ctrl+A`, `Delete`, `Space` (preview); compact Track Details drawer (codec, bit depth/sample rate, path, cover resolution, Spotify match diagnostics); side-by-side duplicate comparison across folders/formats.
+- [x] **Wi-Fi Send to Phone (QR transfer):** Opt-in temporary LAN download link + QR code on any track or album (single file or album ZIP, ephemeral token expiring after transfer/timeout).
+- [x] **Drag-to-reorder album tracklists & multi-disc dividers:** Reorder tracks inside an album page and batch-save `track_number` tags in one click, plus Disc 1 / Disc 2 section headers.
+- [x] **Synced lyrics (`.lrc`) support:** Fetch via LRCLIB (free, no API key, stdlib HTTP) or attach local sidecar `.lrc` files for local/unreleased tracks.
+- [x] **Optional loudness normalization (`-14 LUFS`):** Optional `ffmpeg` loudness normalization on download/convert so leaks and YouTube rips match Spotify's streaming catalog volume.
+- [x] **Keyboard shortcuts, Track Technical Inspector, & side-by-side Duplicate Resolver:** `/` or `Ctrl+F` search, `Ctrl+V` quick-inspect URL, `Ctrl+A`, `Delete`, `Space` (preview); compact Track Details drawer (codec, bit depth/sample rate, path, cover resolution, Spotify match diagnostics); side-by-side duplicate comparison across folders/formats.
 
 ### Pass 2 — Modularize Frontend (`spicetify-apps/local-vault/index.js`)
 - [x] **Goal:** Split `spicetify-apps/local-vault/index.js` (~8.5k lines) into clean, focused modules using Spicetify CustomApp native `manifest.json` `subfiles` (zero bundler/build step required):

@@ -934,6 +934,9 @@ function TrackContextMenu({
   onAiTag,
   onConvert,
   onConvertBatch,
+  onSendQr,
+  onLyrics,
+  onInspect,
   onEdit,
   onReveal,
   onDelete,
@@ -1178,6 +1181,47 @@ function TrackContextMenu({
           h(Icon, { name: "convert", size: 14 }),
           `Convert ${tracks.length} to MP3`
         ),
+      onSendQr &&
+        h(
+          "button",
+          {
+            className: "lv-menu-item",
+            onClick: () => {
+              onClose();
+              onSendQr(tracks);
+            },
+          },
+          h(Icon, { name: "qr", size: 14 }),
+          isMulti ? `Send ${tracks.length} to Phone (QR)` : "Send to Phone (QR)"
+        ),
+      !isMulti &&
+        onLyrics &&
+        h(
+          "button",
+          {
+            className: "lv-menu-item",
+            onClick: () => {
+              onClose();
+              onLyrics(track);
+            },
+          },
+          h(Icon, { name: "lyrics", size: 14 }),
+          "Lyrics (.lrc)…"
+        ),
+      !isMulti &&
+        onInspect &&
+        h(
+          "button",
+          {
+            className: "lv-menu-item",
+            onClick: () => {
+              onClose();
+              onInspect(track);
+            },
+          },
+          h(Icon, { name: "info", size: 14 }),
+          "Track Details & Inspector"
+        ),
       !isMulti &&
         h(
           "button",
@@ -1311,6 +1355,12 @@ function getTrackRowComponent() {
     cloudImportAvailable = true,
     folderMissingInSpotify = false,
     hideAlbumColumn = false,
+    reorderable = false,
+    isDragTarget = false,
+    onDragStartRow,
+    onDragOverRow,
+    onDropRow,
+    onDragEndRow,
     uploadJob,
     isCurrent,
     isPlayingThis,
@@ -1327,7 +1377,12 @@ function getTrackRowComponent() {
     return h(
       "div",
       {
-        className: `lv-track-row ${isSelected ? "selected" : ""} ${menuOpen ? "menu-open" : ""} ${isCurrent ? "playing" : ""}`,
+        className: `lv-track-row ${isSelected ? "selected" : ""} ${menuOpen ? "menu-open" : ""} ${isCurrent ? "playing" : ""} ${isDragTarget ? "lv-drag-over-row" : ""}`,
+        draggable: Boolean(reorderable),
+        onDragStart: reorderable ? (e) => onDragStartRow?.(e, t.id) : undefined,
+        onDragOver: reorderable ? (e) => onDragOverRow?.(e, t.id) : undefined,
+        onDrop: reorderable ? (e) => onDropRow?.(e, t.id) : undefined,
+        onDragEnd: reorderable ? () => onDragEndRow?.() : undefined,
         onClick: (e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || selectMode) {
             e.preventDefault();
@@ -1340,11 +1395,13 @@ function getTrackRowComponent() {
           actionsRef.current.openMenu(t, isSelected, e.clientX, e.clientY, tracksListRef.current);
         },
       },
-      // Column 1: # / Equalizer / Play-Pause on hover / Select checkbox
+      // Column 1: # / Equalizer / Play-Pause on hover / Select checkbox / Reorder grip
       h(
         "div",
         { className: "lv-idx-cell" },
-        showCheck
+        reorderable
+          ? h("span", { className: "lv-drag-grip", title: "Drag to reorder" }, h(Icon, { name: "grip", size: 14 }))
+          : showCheck
           ? h("input", {
               type: "checkbox",
               checked: isSelected,
