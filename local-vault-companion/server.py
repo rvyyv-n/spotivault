@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config import CONFIG_DIR, get_spotify_sync_status, load_config, save_config
 from library_index import LibraryIndex
-from lyrics import fetch_lrclib_lyrics, read_sidecar_lyrics, save_sidecar_lyrics
+from lyrics import enrich_lyrics_payload, fetch_lrclib_lyrics, get_or_fetch_track_lyrics, read_sidecar_lyrics, save_sidecar_lyrics
 from media_engine import (
     ConversionManager,
     DownloadManager,
@@ -303,13 +303,39 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "jobs": CONVERSIONS.list_jobs()})
                 return
 
+            if path == "/api/lyrics/lookup":
+                title = (query.get("title", [""])[0] or "").strip()
+                artist = (query.get("artist", [""])[0] or "").strip()
+                album = (query.get("album", [""])[0] or "").strip()
+                try:
+                    duration = float(query.get("duration", ["0"])[0] or 0)
+                except ValueError:
+                    duration = 0.0
+                auto_fetch = query.get("auto_fetch", ["1"])[0] != "0"
+                force_refetch = query.get("force", ["0"])[0] == "1"
+                info = get_or_fetch_track_lyrics(
+                    {"title": title, "artist": artist, "album": album, "duration": duration},
+                    auto_fetch=auto_fetch,
+                    save_fetched=False,
+                    force_refetch=force_refetch,
+                )
+                self._send_json({"ok": True, **info})
+                return
+
             if path.startswith("/api/tracks/") and path.endswith("/lyrics"):
                 track_id = unquote(path[len("/api/tracks/") : -len("/lyrics")])
                 track = INDEX.get_track(track_id)
                 if not track:
                     self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
                     return
-                info = read_sidecar_lyrics(track["path"])
+                auto_fetch = query.get("auto_fetch", ["0"])[0] == "1"
+                force_refetch = query.get("force", ["0"])[0] == "1"
+                info = get_or_fetch_track_lyrics(
+                    track,
+                    auto_fetch=auto_fetch,
+                    save_fetched=True,
+                    force_refetch=force_refetch,
+                )
                 self._send_json({"ok": True, "track_id": track_id, **info})
                 return
 
@@ -977,7 +1003,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                     text_to_save = res.get("synced_lyrics") or res.get("plain_lyrics") or ""
                     if text_to_save:
                         saved_info = save_sidecar_lyrics(track["path"], text_to_save)
-                self._send_json({"ok": True, **res, "sidecar": saved_info})
+                self._send_json({"ok": True, **enrich_lyrics_payload(res), "sidecar": saved_info})
                 return
 
             if path.startswith("/api/tracks/") and path.endswith("/lyrics"):
@@ -989,7 +1015,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 lrc_text = str(body.get("lyrics") or "")
                 del_empty = bool(body.get("delete_if_empty", False))
                 saved = save_sidecar_lyrics(track["path"], lrc_text, delete_if_empty=del_empty)
-                self._send_json({"ok": True, **saved})
+                self._send_json({"ok": True, **enrich_lyrics_payload(saved)})
                 return
 
             if path == "/api/convert/batch":

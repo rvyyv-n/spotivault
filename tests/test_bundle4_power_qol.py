@@ -126,6 +126,69 @@ class LyricsTests(unittest.TestCase):
             self.assertTrue(res["found"])
             self.assertEqual(res["synced_lyrics"], "[00:01.00] Line 1")
 
+    def test_parse_lrc_lines_and_auto_fetch_caches_sidecar(self) -> None:
+        raw = (
+            "[ar:Frank Ocean]\n"
+            "[ti:Novacane]\n"
+            "[00:12.50][00:45.00] Sink full of dishes\n"
+            "[00:05.10] I think I started somethin'\n"
+        )
+        lines = lrc_mod.parse_lrc_lines(raw)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], {"time_ms": 5100, "text": "I think I started somethin'"})
+        self.assertEqual(lines[1], {"time_ms": 12500, "text": "Sink full of dishes"})
+        self.assertEqual(lines[2], {"time_ms": 45000, "text": "Sink full of dishes"})
+
+        with tempfile.TemporaryDirectory() as td:
+            audio = Path(td) / "Novacane.flac"
+            audio.write_bytes(b"stub")
+            track = {
+                "path": str(audio),
+                "title": "Novacane (Explicit Version)",
+                "artist": "Frank Ocean",
+                "album": "Nostalgia, Ultra.",
+                "duration": 302.0,
+            }
+            lrc_mod._LRCLIB_MISS_CACHE.clear()
+            with mock.patch.object(
+                lrc_mod,
+                "fetch_lrclib_lyrics",
+                return_value={
+                    "found": True,
+                    "source": "lrclib",
+                    "synced_lyrics": "[00:05.10] First line\n[00:10.00] Second line",
+                    "plain_lyrics": "First line\nSecond line",
+                },
+            ) as mocked_fetch:
+                res1 = lrc_mod.get_or_fetch_track_lyrics(track, auto_fetch=True, save_fetched=True)
+                self.assertTrue(res1["synced"])
+                self.assertTrue(res1["has_sidecar"])
+                self.assertEqual(len(res1["lines"]), 2)
+                self.assertEqual(mocked_fetch.call_count, 1)
+
+                # Second call loads straight from the saved .lrc sidecar without hitting LRCLIB
+                res2 = lrc_mod.get_or_fetch_track_lyrics(track, auto_fetch=True, save_fetched=True)
+                self.assertEqual(res2["source"], "sidecar")
+                self.assertEqual(mocked_fetch.call_count, 1)
+
+            # Negative miss cache prevents repeated LRCLIB calls for unreleased tracks
+            leak = Path(td) / "Unreleased.mp3"
+            leak.write_bytes(b"stub")
+            leak_track = {"path": str(leak), "title": "Unreleased Demo", "artist": "Unknown", "album": "", "duration": 120.0}
+            with mock.patch.object(
+                lrc_mod,
+                "fetch_lrclib_lyrics",
+                return_value={"found": False, "source": "lrclib", "synced_lyrics": "", "plain_lyrics": ""},
+            ) as mocked_miss:
+                r1 = lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True)
+                r2 = lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True)
+                self.assertEqual(len(r1["lines"]), 0)
+                self.assertEqual(len(r2["lines"]), 0)
+                self.assertEqual(mocked_miss.call_count, 1)
+                # force_refetch bypasses negative cache
+                lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True, force_refetch=True)
+                self.assertEqual(mocked_miss.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

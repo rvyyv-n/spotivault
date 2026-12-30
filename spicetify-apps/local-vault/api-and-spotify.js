@@ -544,6 +544,9 @@ function parseLocalVaultRoute(location) {
   if (head === "add" || head === "download") {
     return { tab: "download", albumView: "albums", selectedAlbumId: null, selectedArtistId: null, trackFilter: "all" };
   }
+  if (head === "lyrics") {
+    return { tab: "lyrics", albumView: "albums", selectedAlbumId: null, selectedArtistId: null, trackFilter: "all" };
+  }
   return { tab: "tracks", albumView: "albums", selectedAlbumId: null, selectedArtistId: null, trackFilter: filter };
 }
 
@@ -554,6 +557,7 @@ function buildLocalVaultUrl({
   selectedArtistId = null,
   trackFilter = "all",
 }) {
+  if (tab === "lyrics") return "/local-vault/lyrics";
   if (tab === "download") return "/local-vault/add";
   if (tab === "folders") return "/local-vault/folders";
   if (tab === "albums") {

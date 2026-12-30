@@ -196,6 +196,7 @@ function testSpicetifyModularBundle() {
     "TrackInspectorModal",
     "DuplicateResolverModal",
     "ConfirmModal",
+    "LiveLyricsView",
     "getTrackRowComponent",
     "fetchAllSpotifyPages",
     "api",
@@ -300,6 +301,7 @@ function testLocalVaultRoutes() {
     { input: { tab: "artists", selectedArtistId: "art99887766" }, url: "/local-vault/artist/art99887766" },
     { input: { tab: "folders" }, url: "/local-vault/folders" },
     { input: { tab: "download" }, url: "/local-vault/add" },
+    { input: { tab: "lyrics" }, url: "/local-vault/lyrics" },
   ];
 
   for (const c of cases) {

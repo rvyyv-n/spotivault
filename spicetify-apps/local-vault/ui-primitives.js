@@ -1669,6 +1669,7 @@ function PreviewMiniPlayer({
   onPrev,
   onNext,
   onPlayingChange,
+  onOpenLyrics,
   onConvert,
   onClose,
 }) {
@@ -1853,6 +1854,17 @@ function PreviewMiniPlayer({
             `${track.artist} · ${String(track.ext || "").toUpperCase()} Preview`
           )
         ),
+        onOpenLyrics &&
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-icon",
+              title: "Synced Lyrics",
+              onClick: () => onOpenLyrics(track),
+            },
+            h(Icon, { name: "lyrics", size: 13 })
+          ),
         !track.spotify_compatible &&
           onConvert &&
           h(
@@ -2034,6 +2046,344 @@ function ConfirmModal({
           )
         )
       )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Spotify-Native Full-Page Live Synced Lyrics View (/local-vault/lyrics)
+// ---------------------------------------------------------------------------
+function LiveLyricsView({
+  activeTrack,
+  spotifyItem,
+  previewTrack,
+  previewAudioRef,
+  lyricsRevision = 0,
+  onEditLyrics,
+  onGoBack,
+}) {
+  const React = getReact();
+  const h = React.createElement;
+
+  const isPreviewSource = Boolean(previewTrack && previewAudioRef?.current && (!spotifyItem || !activeTrack || previewTrack.id === activeTrack.id));
+  const displayTitle = activeTrack?.title || spotifyItem?.name || parseLocalUriParts(spotifyItem?.uri || "")?.title || "";
+  const displayArtist =
+    activeTrack?.artist ||
+    (spotifyItem?.artists || []).map((a) => a?.name).filter(Boolean).join(", ") ||
+    parseLocalUriParts(spotifyItem?.uri || "")?.artist ||
+    "";
+  const displayAlbum = activeTrack?.album || spotifyItem?.album?.name || "";
+  const displayDuration = Number(activeTrack?.duration) || (Number(spotifyItem?.duration?.milliseconds) || 0) / 1000;
+  const coverUrl = activeTrack?.artwork_url ? `${API_BASE}${activeTrack.artwork_url}` : null;
+  const trackKey = activeTrack?.id || spotifyItem?.uri || `${displayArtist}::${displayTitle}`;
+
+  const [loading, setLoading] = React.useState(false);
+  const [lyricsData, setLyricsData] = React.useState(null); // { synced, lines, source, has_sidecar }
+  const [posMs, setPosMs] = React.useState(0);
+  const [refetching, setRefetching] = React.useState(false);
+  const lineRefs = React.useRef([]);
+  const userScrollPauseUntilRef = React.useRef(0);
+  const lastActiveIdxRef = React.useRef(-1);
+  const reqIdRef = React.useRef(0);
+
+  const loadLyrics = React.useCallback(
+    async (force = false) => {
+      const reqId = ++reqIdRef.current;
+      if (!displayTitle && !activeTrack?.id) {
+        setLyricsData(null);
+        return;
+      }
+      if (force) setRefetching(true);
+      else setLoading(true);
+      try {
+        let res;
+        if (activeTrack?.id) {
+          res = await api(
+            `/api/tracks/${encodeURIComponent(activeTrack.id)}/lyrics?auto_fetch=1${force ? "&force=1" : ""}`
+          );
+        } else {
+          const qs = new URLSearchParams({
+            title: displayTitle,
+            artist: displayArtist,
+            album: displayAlbum,
+            duration: String(Math.round(displayDuration || 0)),
+            auto_fetch: "1",
+            ...(force ? { force: "1" } : {}),
+          });
+          res = await api(`/api/lyrics/lookup?${qs.toString()}`);
+        }
+        if (reqId !== reqIdRef.current) return;
+        setLyricsData(res);
+      } catch {
+        if (reqId !== reqIdRef.current) return;
+        setLyricsData({ synced: false, lines: [], source: "none", has_sidecar: false });
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefetching(false);
+        }
+      }
+    },
+    [activeTrack?.id, displayTitle, displayArtist, displayAlbum, displayDuration]
+  );
+
+  React.useEffect(() => {
+    lastActiveIdxRef.current = -1;
+    lineRefs.current = [];
+    loadLyrics(false);
+  }, [trackKey, lyricsRevision, loadLyrics]);
+
+  const lines = lyricsData?.lines || [];
+  const isSynced = Boolean(lyricsData?.synced && lines.length > 0);
+
+  // Smooth timestamp tracking ONLY while LiveLyricsView is mounted with synced lyrics
+  React.useEffect(() => {
+    if (!isSynced) return;
+    let rafId = 0;
+    let disposed = false;
+
+    const readPositionMs = () => {
+      if (isPreviewSource && previewAudioRef?.current) {
+        return Math.max(0, (previewAudioRef.current.currentTime || 0) * 1000);
+      }
+      try {
+        const st = Spicetify.Platform?.PlayerAPI?.getState?.();
+        if (st) {
+          const base = Number(st.positionAsOfTimestamp) || 0;
+          if (st.isPaused) return base;
+          const speed = Number(st.speed) || 1;
+          const elapsed = Math.max(0, Date.now() - (Number(st.timestamp) || Date.now()));
+          return Math.max(0, base + elapsed * speed);
+        }
+      } catch {}
+      try {
+        if (typeof Spicetify.Player?.getProgress === "function") {
+          return Math.max(0, Number(Spicetify.Player.getProgress()) || 0);
+        }
+      } catch {}
+      return 0;
+    };
+
+    const tick = () => {
+      if (disposed) return;
+      const next = readPositionMs();
+      setPosMs((prev) => (Math.abs(prev - next) >= 50 ? next : prev));
+      rafId = requestAnimationFrame(tick);
+    };
+
+    setPosMs(readPositionMs());
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [trackKey, isPreviewSource, previewAudioRef, isSynced]);
+
+  // Active line index (small +120ms lookahead matches Spotify's crisp line timing)
+  let activeIdx = -1;
+  if (isSynced) {
+    const t = posMs + 120;
+    for (let i = 0; i < lines.length; i++) {
+      if (typeof lines[i].time_ms === "number" && lines[i].time_ms <= t) {
+        activeIdx = i;
+      } else if (typeof lines[i].time_ms === "number" && lines[i].time_ms > t) {
+        break;
+      }
+    }
+  }
+
+  // Smoothly keep the active line centered (respecting manual user scrolling for 4 seconds)
+  React.useEffect(() => {
+    if (!isSynced || activeIdx < 0 || activeIdx === lastActiveIdxRef.current) return;
+    lastActiveIdxRef.current = activeIdx;
+    if (Date.now() < userScrollPauseUntilRef.current) return;
+    const node = lineRefs.current[activeIdx];
+    if (node && typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch {}
+    }
+  }, [activeIdx, isSynced]);
+
+  function handleSeekLine(timeMs) {
+    if (typeof timeMs !== "number") return;
+    userScrollPauseUntilRef.current = 0;
+    if (isPreviewSource && previewAudioRef?.current) {
+      previewAudioRef.current.currentTime = timeMs / 1000;
+      setPosMs(timeMs);
+      return;
+    }
+    try {
+      if (typeof Spicetify.Platform?.PlayerAPI?.seekTo === "function") {
+        Spicetify.Platform.PlayerAPI.seekTo(timeMs);
+      } else if (typeof Spicetify.Player?.seek === "function") {
+        Spicetify.Player.seek(timeMs);
+      }
+      setPosMs(timeMs);
+    } catch {}
+  }
+
+  // Pause auto-scroll briefly when user scrolls manually
+  React.useEffect(() => {
+    const pauseAuto = () => {
+      userScrollPauseUntilRef.current = Date.now() + 4000;
+    };
+    window.addEventListener("wheel", pauseAuto, { passive: true });
+    window.addEventListener("touchmove", pauseAuto, { passive: true });
+    return () => {
+      window.removeEventListener("wheel", pauseAuto);
+      window.removeEventListener("touchmove", pauseAuto);
+    };
+  }, []);
+
+  if (!displayTitle) {
+    return h(
+      "div",
+      { className: "lv-lyrics-page" },
+      h(
+        "div",
+        { className: "lv-lyrics-empty" },
+        h("div", { style: { fontSize: 22, fontWeight: 700, marginBottom: 8 } }, "Play a local track to see lyrics"),
+        h(
+          "button",
+          { type: "button", className: "lv-btn lv-btn-soft", onClick: onGoBack },
+          h(Icon, { name: "back", size: 14 }),
+          "Back to Local Vault"
+        )
+      )
+    );
+  }
+
+  return h(
+    "div",
+    { className: "lv-lyrics-page" },
+    coverUrl &&
+      h("div", {
+        className: "lv-lyrics-bg",
+        style: { backgroundImage: `url("${coverUrl}")` },
+      }),
+    h(
+      "div",
+      { className: "lv-lyrics-topbar" },
+      h(
+        "button",
+        { type: "button", className: "lv-btn lv-btn-sm lv-btn-ghost", onClick: onGoBack },
+        h(Icon, { name: "back", size: 14 }),
+        "Local Vault"
+      ),
+      h(
+        "div",
+        { className: "lv-lyrics-now" },
+        coverUrl &&
+          h("div", { className: "lv-track-thumb", style: { width: 32, height: 32, flexShrink: 0 } }, h(SafeArt, { src: coverUrl, iconSize: 14 })),
+        h(
+          "div",
+          { style: { minWidth: 0 } },
+          h("div", { className: "lv-truncate", style: { fontWeight: 700, fontSize: 13.5 } }, displayTitle),
+          h("div", { className: "lv-truncate", style: { fontSize: 11.5, color: "var(--lv-subtext)" } }, displayArtist)
+        )
+      ),
+      h(
+        "div",
+        { style: { display: "flex", gap: 6, alignItems: "center" } },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lv-btn lv-btn-icon",
+            title: "Re-fetch lyrics from LRCLIB",
+            disabled: refetching || loading,
+            onClick: () => loadLyrics(true),
+          },
+          h(Icon, { name: "refresh", size: 14 })
+        ),
+        activeTrack &&
+          onEditLyrics &&
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-icon",
+              title: "Edit or attach .lrc lyrics",
+              onClick: () => onEditLyrics(activeTrack),
+            },
+            h(Icon, { name: "edit", size: 14 })
+          )
+      )
+    ),
+
+    h(
+      "div",
+      { className: "lv-lyrics-content" },
+      loading &&
+        h("div", { className: "lv-lyrics-empty" }, h("div", { style: { fontSize: 18, fontWeight: 600, color: "var(--lv-subtext)" } }, "Loading lyrics…")),
+      !loading &&
+        lines.length === 0 &&
+        h(
+          "div",
+          { className: "lv-lyrics-empty" },
+          h("div", { style: { fontSize: 24, fontWeight: 700, marginBottom: 8 } }, "No lyrics found for this track yet"),
+          h(
+            "div",
+            { style: { fontSize: 14, color: "var(--lv-subtext)", maxWidth: 420, marginBottom: 18, lineHeight: 1.5 } },
+            "Unreleased tracks and leaks may not be on LRCLIB — you can paste or attach a local .lrc file anytime."
+          ),
+          h(
+            "div",
+            { style: { display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" } },
+            activeTrack &&
+              onEditLyrics &&
+              h(
+                "button",
+                { type: "button", className: "lv-btn lv-btn-primary", onClick: () => onEditLyrics(activeTrack) },
+                h(Icon, { name: "edit", size: 14 }),
+                "Add / Paste Lyrics (.lrc)"
+              ),
+            h(
+              "button",
+              { type: "button", className: "lv-btn", disabled: refetching, onClick: () => loadLyrics(true) },
+              h(Icon, { name: "refresh", size: 14 }),
+              refetching ? "Searching…" : "Retry LRCLIB"
+            )
+          )
+        ),
+      !loading &&
+        lines.length > 0 &&
+        h(
+          "div",
+          { className: "lv-lyrics-lines" },
+          lines.map((line, i) => {
+            const text = line.text || "♪";
+            let cls = "lv-lyric-line";
+            if (!isSynced) {
+              cls += " plain";
+            } else if (i === activeIdx) {
+              cls += " active";
+            } else if (i < activeIdx) {
+              cls += " passed";
+            } else {
+              cls += " upcoming";
+            }
+            return h(
+              "div",
+              {
+                key: `${i}-${line.time_ms ?? "p"}`,
+                ref: (el) => {
+                  lineRefs.current[i] = el;
+                },
+                dir: "auto",
+                className: cls,
+                onClick: isSynced ? () => handleSeekLine(line.time_ms) : undefined,
+              },
+              text
+            );
+          }),
+          h(
+            "div",
+            { className: "lv-lyrics-footer" },
+            lyricsData?.source === "sidecar" ? "Loaded from local .lrc file" : "Synced lyrics provided by LRCLIB"
+          )
+        )
     )
   );
 }

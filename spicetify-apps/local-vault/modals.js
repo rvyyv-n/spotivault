@@ -2315,7 +2315,7 @@ function QrTransferModal({ tracks, label, onClose }) {
 // ---------------------------------------------------------------------------
 // Synced Lyrics (.lrc) Modal (LRCLIB Fetch + Local Sidecar Editor/Upload)
 // ---------------------------------------------------------------------------
-function LyricsModal({ track, onClose }) {
+function LyricsModal({ track, onSaved, onClose }) {
   const React = getReact();
   const h = React.createElement;
   const [loading, setLoading] = React.useState(true);
@@ -2384,6 +2384,7 @@ function LyricsModal({ track, onClose }) {
       setHasSidecar(Boolean(res.has_sidecar));
       setStatusMsg(res.has_sidecar ? "Saved .lrc sidecar file next to audio." : "Removed empty .lrc sidecar.");
       notify(res.has_sidecar ? "Lyrics .lrc saved" : "Lyrics .lrc removed");
+      onSaved?.();
     } catch (err) {
       setStatusMsg(`Error: ${err.message}`);
     } finally {

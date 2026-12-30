@@ -119,6 +119,7 @@ function LocalVaultApp() {
   const [artistPhotoModal, setArtistPhotoModal] = React.useState(null); // artistName string
   const [qrTransferModal, setQrTransferModal] = React.useState(null); // { tracks, label }
   const [lyricsModalTrack, setLyricsModalTrack] = React.useState(null);
+  const [lyricsRevision, setLyricsRevision] = React.useState(0);
   const [inspectorTrack, setInspectorTrack] = React.useState(null);
   const [showDupResolver, setShowDupResolver] = React.useState(false);
   const [confirmState, setConfirmState] = React.useState(null); // { title, message, confirmLabel, danger, onConfirm }
@@ -2266,12 +2267,68 @@ function LocalVaultApp() {
     );
   }
 
+  // Sync html.lv-lyrics-open class so Spotify's native Lyrics button shows active state
+  React.useEffect(() => {
+    const isOpen = tab === "lyrics";
+    document.documentElement.classList.toggle("lv-lyrics-open", isOpen);
+    return () => {
+      document.documentElement.classList.remove("lv-lyrics-open");
+    };
+  }, [tab]);
+
+  // Resolve currently playing Spotify local track or preview track for LiveLyricsView
+  const activeLyricsContext = React.useMemo(() => {
+    let spItemLive = null;
+    try {
+      spItemLive = Spicetify.Platform?.PlayerAPI?.getState?.()?.item || Spicetify.Player?.data?.item || null;
+    } catch {}
+    const liveUri = String(nowPlaying.uri || spItemLive?.uri || "");
+    const isLiveLocal =
+      Boolean(spItemLive?.isLocal) ||
+      liveUri.startsWith("spotify:local:") ||
+      Boolean(liveUri && (library.tracks || []).some((t) => {
+        const sp = resolvedByTrackId.get(t.id);
+        return sp && (sp.uri === liveUri || sp.altSynced?.uri === liveUri || sp.importedItem?.uri === liveUri);
+      }));
+
+    if (previewTrack && (!isLiveLocal || previewPlaying)) {
+      return { track: previewTrack, spItem: null };
+    }
+    if (liveUri) {
+      for (const t of library.tracks || []) {
+        const sp = resolvedByTrackId.get(t.id);
+        if (
+          sp &&
+          (sp.uri === liveUri ||
+            sp.altSynced?.uri === liveUri ||
+            sp.importedItem?.uri === liveUri ||
+            sp.importedItem?.episodeUri === liveUri)
+        ) {
+          return { track: t, spItem: spItemLive };
+        }
+      }
+      // Fallback match by title + artist if LocalFilesAPI URI differed slightly
+      if (isLiveLocal && spItemLive) {
+        const parsed = parseLocalUriParts(liveUri);
+        const liveTitle = normKey(spItemLive.name || parsed?.title || "");
+        const liveArtist = normKey((spItemLive.artists || []).map((a) => a?.name).join(" ") || parsed?.artist || "");
+        const hit = (library.tracks || []).find(
+          (t) => normKey(t.title) === liveTitle && (!liveArtist || normKey(t.artist).includes(liveArtist) || liveArtist.includes(normKey(t.primary_artist)))
+        );
+        if (hit) return { track: hit, spItem: spItemLive };
+        return { track: null, spItem: spItemLive };
+      }
+    }
+    if (previewTrack) return { track: previewTrack, spItem: null };
+    return { track: null, spItem: null };
+  }, [nowPlaying.uri, library.tracks, resolvedByTrackId, previewTrack, previewPlaying]);
+
   const stats = library.stats || {};
   const activeDownloads = jobs.filter((j) => ["queued", "downloading", "processing", "tagging"].includes(j.status)).length;
   const isDetailView =
     (tab === "albums" && Boolean(selectedAlbumId)) ||
     (tab === "artists" && Boolean(selectedArtistId));
-  const showActionBar = tab !== "download" && !isDetailView;
+  const showActionBar = tab !== "download" && tab !== "lyrics" && !isDetailView;
 
   const filterLabelMap = {
     imported: `Imported (${importedCounts.imported})`,
@@ -2290,9 +2347,10 @@ function LocalVaultApp() {
 
   return h(
     "div",
-    { className: "lv-root" },
-    // Clean Spotify + Apple Music Liquid Glass Header (Title + 2 calm floating controls)
-    h(
+    { className: `lv-root ${tab === "lyrics" ? "lv-root-lyrics" : ""}` },
+    // Clean Spotify + Apple Music Liquid Glass Header (hidden during full-page Live Lyrics view)
+    tab !== "lyrics" &&
+      h(
       "div",
       { className: "lv-header" },
       h(
@@ -2859,6 +2917,26 @@ function LocalVaultApp() {
       navigateVault,
       refreshLibrary,
     }),
+    tab === "lyrics" &&
+      h(LiveLyricsView, {
+        activeTrack: activeLyricsContext.track,
+        spotifyItem: activeLyricsContext.spItem,
+        previewTrack,
+        previewAudioRef,
+        lyricsRevision,
+        onEditLyrics: (tr) => setLyricsModalTrack(tr),
+        onGoBack: () => {
+          const ret = window.__LV_LYRICS_RETURN_PATH__;
+          if (ret && ret !== "/local-vault/lyrics") {
+            window.__LV_LYRICS_RETURN_PATH__ = null;
+            try {
+              Spicetify.Platform.History.push(ret);
+              return;
+            } catch {}
+          }
+          navigateVault({ tab: "tracks" });
+        },
+      }),
     tab === "albums" && renderAlbumsTab(),
     tab === "artists" && renderArtistsTab(),
     tab === "tracks" && renderTracksTab(),
@@ -2884,6 +2962,7 @@ function LocalVaultApp() {
             if (canNext) setPreviewTrack(list[idx + 1]);
           },
           onPlayingChange: setPreviewPlaying,
+          onOpenLyrics: () => navigateVault({ tab: "lyrics" }),
           onConvert: (tr) => handleConvertToSpotify(tr, "m4a"),
           onClose: () => {
             setPreviewPlaying(false);
@@ -2969,6 +3048,7 @@ function LocalVaultApp() {
     lyricsModalTrack &&
       h(LyricsModal, {
         track: lyricsModalTrack,
+        onSaved: () => setLyricsRevision((r) => r + 1),
         onClose: () => setLyricsModalTrack(null),
       }),
 

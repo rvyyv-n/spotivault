@@ -123,6 +123,38 @@
       "  text-decoration: underline !important;",
       "  color: var(--spice-text, currentColor) !important;",
       "}",
+      "/* Enable & style Spotify's native Now Playing Lyrics button for local files */",
+      'html.lv-playing-local [data-testid="lyrics-button"] {',
+      "  opacity: 1 !important;",
+      "  pointer-events: auto !important;",
+      "  cursor: pointer !important;",
+      "}",
+      "#lv-local-lyrics-btn {",
+      "  display: inline-flex;",
+      "  align-items: center;",
+      "  justify-content: center;",
+      "  background: transparent;",
+      "  border: 0;",
+      "  padding: 0;",
+      "  width: 32px;",
+      "  height: 32px;",
+      "  color: var(--spice-subtext, hsla(0, 0%, 100%, 0.7));",
+      "  cursor: pointer;",
+      "  transition: color 0.14s ease, transform 0.14s ease;",
+      "}",
+      "#lv-local-lyrics-btn svg {",
+      "  width: 16px;",
+      "  height: 16px;",
+      "  fill: currentColor;",
+      "}",
+      'html.lv-playing-local [data-testid="lyrics-button"]:hover,',
+      "#lv-local-lyrics-btn:hover {",
+      "  color: var(--spice-text, currentColor) !important;",
+      "}",
+      'html.lv-playing-local.lv-lyrics-open [data-testid="lyrics-button"],',
+      "html.lv-lyrics-open #lv-local-lyrics-btn {",
+      "  color: var(--spice-button, var(--spice-accent, #fa2d48)) !important;",
+      "}",
       '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) .main-trackList-rowSubTitle,',
       '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) [aria-colindex="3"] span {',
       "  cursor: pointer !important;",
@@ -1043,6 +1075,102 @@
   let _lastPlayingUri = null;
   let _lastPlayingIsLocal = null;
 
+  const SPOTIFY_LYRICS_MIC_PATH =
+    "M13.426 2.574a2.831 2.831 0 0 0-4.797 1.55l3.247 3.247a2.831 2.831 0 0 0 1.55-4.797M10.5 8.118l-2.619-2.62L4.74 9.075 2.065 12.12a1.287 1.287 0 0 0 1.816 1.816l3.06-2.688 3.56-3.129zM7.12 4.094a4.331 4.331 0 1 1 4.786 4.786l-3.974 3.493-3.06 2.689a2.787 2.787 0 0 1-3.933-3.933l2.676-3.045z";
+
+  let _lyricsBtnRetryTimer = null;
+
+  function syncLocalLyricsButton(isLocal) {
+    try {
+      clearTimeout(_lyricsBtnRetryTimer);
+      const injected = document.getElementById("lv-local-lyrics-btn");
+      const nativeBtn = document.querySelector('[data-testid="lyrics-button"]:not(#lv-local-lyrics-btn)');
+
+      if (!isLocal) {
+        if (injected && typeof injected.remove === "function") injected.remove();
+        if (nativeBtn && nativeBtn.getAttribute("data-lv-lyrics-enabled") === "1") {
+          nativeBtn.removeAttribute("data-lv-lyrics-enabled");
+        }
+        return;
+      }
+
+      // If Spotify rendered its own lyrics button, simply keep it enabled
+      if (nativeBtn) {
+        if (injected && typeof injected.remove === "function") injected.remove();
+        if (nativeBtn.disabled) nativeBtn.disabled = false;
+        nativeBtn.removeAttribute("disabled");
+        if (nativeBtn.getAttribute("aria-disabled") === "true") nativeBtn.setAttribute("aria-disabled", "false");
+        nativeBtn.setAttribute("data-lv-lyrics-enabled", "1");
+        return;
+      }
+
+      // Spotify unmounts [data-testid="lyrics-button"] completely for spotify:local: URIs —
+      // inject an identical native-styled Lyrics mic button right before the Queue button.
+      if (injected) return;
+      const queueBtn = document.querySelector('[data-testid="control-button-queue"]');
+      const extraControls =
+        queueBtn?.closest?.(".main-nowPlayingBar-extraControls") ||
+        document.querySelector(".main-nowPlayingBar-extraControls") ||
+        queueBtn?.parentElement?.parentElement ||
+        queueBtn?.parentElement;
+      if (!extraControls) {
+        // Bottom bar may still be mounting right after Ctrl+Shift+R — retry once
+        _lyricsBtnRetryTimer = setTimeout(() => {
+          const st = Spicetify.Platform?.PlayerAPI?.getState?.();
+          if (isCurrentTrackLocal(st) && !document.getElementById("lv-local-lyrics-btn")) {
+            syncLocalLyricsButton(true);
+          }
+        }, 900);
+        return;
+      }
+
+      const btn = document.createElement("button");
+      btn.id = "lv-local-lyrics-btn";
+      btn.type = "button";
+      btn.className = "main-genericButton-button";
+      btn.setAttribute("data-testid", "lyrics-button");
+      btn.setAttribute("data-lv-lyrics-btn", "1");
+      btn.setAttribute("aria-label", "Lyrics");
+      btn.title = "Lyrics";
+      btn.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor"><path d="${SPOTIFY_LYRICS_MIC_PATH}"></path></svg>`;
+
+      // Insert right before the Queue button's direct child inside extraControls (Spotify's native order)
+      let insertBeforeNode = null;
+      if (queueBtn) {
+        let cur = queueBtn;
+        while (cur && cur.parentElement && cur.parentElement !== extraControls) {
+          cur = cur.parentElement;
+        }
+        if (cur && cur.parentElement === extraControls) insertBeforeNode = cur;
+      }
+      if (insertBeforeNode && typeof extraControls.insertBefore === "function") {
+        extraControls.insertBefore(btn, insertBeforeNode);
+      } else {
+        extraControls.appendChild(btn);
+      }
+    } catch {}
+  }
+
+  function toggleLocalVaultLyrics() {
+    const history = Spicetify.Platform?.History;
+    if (!history) return;
+    const curPath = history.location?.pathname || "";
+    if (curPath === "/local-vault/lyrics") {
+      const ret = window.__LV_LYRICS_RETURN_PATH__;
+      window.__LV_LYRICS_RETURN_PATH__ = null;
+      if (ret && ret !== "/local-vault/lyrics") {
+        history.push(ret);
+      } else if (typeof history.goBack === "function") {
+        history.goBack();
+      } else {
+        history.push("/local-vault");
+      }
+    } else {
+      window.__LV_LYRICS_RETURN_PATH__ = curPath + (history.location?.search || "");
+      history.push("/local-vault/lyrics");
+    }
+  }
+
   function syncPlayingLocalClass(force = false) {
     try {
       const st = Spicetify.Platform?.PlayerAPI?.getState?.();
@@ -1058,11 +1186,14 @@
       _lastPlayingIsLocal = isLocal;
 
       document.documentElement.classList.toggle("lv-playing-local", isLocal);
+      syncLocalLyricsButton(isLocal);
       clearTimeout(_rightArtistTagTimer);
       if (isLocal) {
         tagRightSidebarLocalArtistNodes(st);
         _rightArtistTagTimer = setTimeout(() => {
-          tagRightSidebarLocalArtistNodes(Spicetify.Platform?.PlayerAPI?.getState?.());
+          const latest = Spicetify.Platform?.PlayerAPI?.getState?.();
+          tagRightSidebarLocalArtistNodes(latest);
+          syncLocalLyricsButton(isCurrentTrackLocal(latest));
         }, 180);
       } else if (wasLocal !== false) {
         tagRightSidebarLocalArtistNodes(st);
@@ -1170,7 +1301,7 @@
     chooserEl.id = "lv-artist-chooser";
     const head = document.createElement("div");
     head.className = "lv-ac-head";
-    head.textContent = "Open in SpotiVault";
+    head.textContent = "Open in Local Vault";
     chooserEl.appendChild(head);
     for (const name of clean.slice(0, 6)) {
       const btn = document.createElement("button");
@@ -1244,6 +1375,30 @@
     "click",
     (e) => {
       if (e.button !== 0) return;
+
+      // Case 0: Spotify's native Now Playing bar Lyrics button while a local track is playing
+      let lyricsBtn = e.target?.closest?.('[data-testid="lyrics-button"]');
+      if (!lyricsBtn && document.documentElement.classList.contains("lv-playing-local")) {
+        const candidate = document.querySelector('[data-testid="lyrics-button"]');
+        if (candidate && candidate.disabled) {
+          const r = candidate.getBoundingClientRect();
+          if (r.width > 0 && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+            lyricsBtn = candidate;
+          }
+        }
+      }
+      if (lyricsBtn) {
+        const st = Spicetify.Platform?.PlayerAPI?.getState?.();
+        if (isCurrentTrackLocal(st)) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          syncLocalLyricsButton(true);
+          toggleLocalVaultLyrics();
+          return;
+        }
+      }
+
       if (e.target?.closest?.("a[href], #lv-artist-chooser, .lv-root")) return;
 
       // Case 1: Now Playing Bar OR Right Now-Playing Sidebar local artist click
