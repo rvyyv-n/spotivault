@@ -4,65 +4,100 @@
 
 # SpotiVault
 
-**Local music vault, link downloader, AI tagger, and synced lyrics inside Spotify.**
+**Your local music library, first-class inside Spotify.**
+
+Paste any streaming link or drop local files for tagged, cover-art-complete tracks with live synced lyrics.
 
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-181B18?style=flat-square" alt="Platform: Windows, macOS, Linux">
-  <img src="https://img.shields.io/badge/Spicetify-2.46%2B-2EE671?style=flat-square&logoColor=0B0E0C" alt="Spicetify 2.46+">
+  <img src="https://img.shields.io/badge/Spicetify-2.46%2B-2EE671?style=flat-square" alt="Spicetify 2.46+">
   <img src="https://img.shields.io/badge/companion-Python%20stdlib%20only-30D158?style=flat-square" alt="Zero-Dependency Python Companion">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5E5CE6?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p>
-  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
   <a href="#gallery">Gallery</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#keyboard-shortcuts">Shortcuts</a> ·
-  <a href="#architecture">Architecture</a>
+  <a href="#features">Features</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
 <br>
 
-<img src="images/local-vault-dark.png" alt="SpotiVault — Cross-platform local music manager inside Spotify" width="100%">
+<img src="images/demo.webp" alt="SpotiVault demo: paste a link or search inline, auto-tag with cover art, download, and play natively in Spotify" width="100%">
+<br><sub>Paste a link or search inline → inspect formats &amp; auto-tag with cover art → download → play natively in Spotify</sub>
 
 </div>
 
----
+## Why SpotiVault
 
-## Demo
+- **Get music in:** Paste a link from YouTube, Qobuz, Tidal, Apple Music, Deezer, Spotify, SoundCloud, or Bandcamp, search inline, or drop local folders.
+- **Play natively in Spotify:** Ordered album and artist queues, clickable local artists across Spotify, and live synced lyrics right from the bottom player bar.
+- **Keep your archive tidy:** Automatic AI or free-database tagging, embedded cover art (even in WAV), FLAC + M4A pairing, and Wi-Fi QR transfer to your phone.
 
-<div align="center">
-  <img src="images/demo.webp" alt="SpotiVault demo: paste a link, inspect formats, auto AI-tag album and cover art, download, and play natively in Spotify" width="100%">
-  <br><sub>Paste a link or search inline → inspect formats &amp; auto AI-tag with cover art → download → play natively in Spotify</sub>
-</div>
+## Quick Start
 
----
+### Requirements
 
-## Features
+| Dependency | Notes |
+| --- | --- |
+| Spotify Desktop + [Spicetify](https://spicetify.app) | Tested on Spotify 1.3.14+ and Spicetify 2.46+ |
+| Python 3.10+ | Standard library only—zero pip packages installed |
+| `yt-dlp` & `ffmpeg` (`ffprobe`) | `winget install Python.Python.3.13 yt-dlp.yt-dlp Gyan.FFmpeg` · `brew install yt-dlp ffmpeg` |
 
-### Streaming-Link Downloader & Inline Search
-- **Multi-platform link resolution:** Paste or drag-and-drop URLs from YouTube, Qobuz, Tidal, Apple Music, Deezer, Spotify, Amazon Music, Songlink, SoundCloud, or Bandcamp. Resolves full album tracklists and official cover art, then matches playable streams with duration-aware scoring.
-- **Inline Add Music search & clipboard detection:** Type any song or album name directly in **Add** to search YouTube, SoundCloud, and catalog metadata inline—or click the subtle clipboard chip whenever a supported music URL is copied.
-- **YouTube auth & loudness normalization:** Optional browser or Netscape `cookies.txt` YouTube auth with retry fallback, plus optional `-14 LUFS` `ffmpeg` loudness normalization preserving source sample rate, bit depth, and cover art.
+### 1. Clone and install
 
-### Local Library, Conversion & Spotify Integration
-- **Native Spotify playback & ordered queues:** Plays local albums, artists, and tracks in exact order through Spotify's `LocalFilesAPI`, with clickable local artists across the bottom bar, right pane, and playlists, Back/Forward route history, and OS-aware media-key/skip recovery.
-- **1-click Album / Bulk M4A conversion & lossless pairing:** Convert FLAC/WAV albums asynchronously into a separate Spotify-ready output folder (keeping archival lossless files untouched). Matching FLAC + M4A pairs collapse into one clean library entry that syncs tag and artwork edits to both files.
-- **Spotify Local Files Sync Doctor & readiness column:** Compares your watched folders against Spotify's Local Files configuration and surfaces a dismissible setup banner with 1-click path copy when folders diverge.
-- **Drag-and-drop import & album organization:** Drop local files or whole album folders (`MP3`, `M4A`, `WAV`, `FLAC`, `AIFF`, `OGG`, `OPUS`), drag-to-reorder album tracklists with multi-disc dividers (`Disc 1` / `Disc 2`), and keep the Artists tab focused on main/album artists with an optional `Features` toggle.
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/rvyyv-n/spotivault.git
+cd spotivault
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-### Spotify-Native Live Synced Lyrics
-- **Bottom-bar Lyrics button for local files:** Restores a native-styled Lyrics microphone button right next to Queue whenever a local track plays, opening a full-bleed synced lyrics view with click-to-seek, intro dots, and instant verse snap.
-- **0ms pre-warm & mixed-playlist handoff:** Silently pre-warms lyrics when a local track starts (plus next-track lookahead) so opening Lyrics is instantaneous, and hands off automatically between Spotify's `/lyrics` and Local Vault's `/local-vault/lyrics` on mixed playlists.
-- **Multi-source fallback for releases & leaks:** Checks local sidecar `.lrc` files first, then falls back in parallel across **LRCLIB** (with community artist aliases and relaxed leak-edit matching), **NetEase Cloud Music**, and **lyrics.ovh**—auto-saving `.lrc` sidecars for instant offline reload, with a built-in `.lrc` editor and 1-click Genius search for rare demos.
+**macOS & Linux:**
+```bash
+git clone https://github.com/rvyyv-n/spotivault.git
+cd spotivault
+chmod +x install.sh
+./install.sh
+```
 
-### AI Metadata, Cover Art & Power Tools
-- **Hybrid AI & zero-key tagging:** Auto-clean messy titles, artists, albums, track numbers, and high-res cover art using Gemini, Groq, OpenRouter, local Ollama, or free music databases (Genius, iTunes, Deezer, MusicBrainz).
-- **Pure-Python native WAV artwork:** Writes standard RIFF `id3 ` chunks (ID3v2.3 UTF-16 tags + `APIC` JPEG) directly into `.wav` files bit-exact without touching PCM audio samples.
-- **Custom Local Preview mini-player:** Floating mini-player with hover-swelling scrubber, queue Prev/Next, mutual auto-pause with Spotify's player, active equalizer row highlight, and cached WAV preview fallback for Windows CEF.
-- **Wi-Fi Send to Phone (QR), Inspector & Duplicate Resolver:** Generate an ephemeral local-network QR code (pure stdlib SVG) to send any track or album ZIP straight to your phone, inspect technical audio/Spotify diagnostics, and compare duplicates side-by-side across folders and formats.
+### 2. Enable Local Files in Spotify (required)
 
----
+Open **Spotify → Settings → Your Library → Local Files**, turn on **Show Local Files**, and add your Local Vault folder:
+- **Windows default:** `%USERPROFILE%\Music\Spotify Local Files`
+- **macOS / Linux default:** `~/Music/Spotify Local Files`
+
+> [!NOTE]
+> If lossless FLAC or WAV tracks don't play in your Spotify build, use **Convert to M4A** on any album or selection—converted copies go to a separate Spotify-ready folder while your lossless archive stays untouched.
+
+### 3. Open Local Vault
+
+Restart or hard-reload Spotify (`Ctrl+Shift+R` / `Cmd+Shift+R`) and click **Local Vault** in the sidebar. Installing SpotiVault never modifies your active Spicetify theme.
+
+<details>
+<summary>Installer flags &amp; uninstall</summary>
+
+**Windows (`install.ps1`)** — also accepts GNU-style `--link`, `--no-agent`, `--install-deps`:
+- `-Link` — create directory junctions instead of copying (ideal for live edits; no admin required)
+- `-NoAgent` — skip registering the background logon task
+- `-InstallDeps` — auto-install missing Python, `yt-dlp`, or `ffmpeg` via `winget`
+
+**macOS / Linux (`install.sh`):**
+- `--link` — symlink files instead of copying
+- `--no-agent` — skip installing the background service (LaunchAgent / `systemd --user`)
+
+**Uninstall / Revert:**
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File .\revert.ps1
+```
+```bash
+# macOS & Linux
+./revert.sh
+```
+
+</details>
 
 ## Gallery
 
@@ -74,7 +109,7 @@
     </td>
     <td width="50%" align="center">
       <img src="images/local-vault-tracks.png" alt="SpotiVault Tracks view in light mode" width="100%">
-      <br><sub><b>Tracks · Light Mode</b> — Adapts cleanly to both stock Spotify and Liquid Glass</sub>
+      <br><sub><b>Tracks · Light Mode</b> — Adapts cleanly to stock Spotify and Liquid Glass</sub>
     </td>
   </tr>
   <tr>
@@ -84,114 +119,104 @@
     </td>
     <td width="50%" align="center">
       <img src="images/local-vault-artist.png" alt="SpotiVault Artist page" width="100%">
-      <br><sub><b>Artists</b> — Artist portraits, main-artist filtering &amp; lossless tags</sub>
+      <br><sub><b>Artists</b> — Artist portraits, main-artist filter &amp; lossless tags</sub>
     </td>
   </tr>
 </table>
 
----
+## Features
 
-## Install
+### Adding & Downloading Music
+- Paste or drop URLs from YouTube, Qobuz, Tidal, Apple Music, Deezer, Spotify, Amazon Music, Songlink, SoundCloud, or Bandcamp.
+- Search YouTube, SoundCloud, and catalog metadata inline when you type a song or album name instead of a link.
+- Drop local audio files or whole album folders (MP3, M4A, WAV, FLAC, AIFF, OGG, OPUS).
+- Optional `-14 LUFS` loudness normalization on download or conversion without downgrading sample rate, bit depth, or artwork.
 
-### Windows (PowerShell)
-Requires [Spicetify](https://spicetify.app), Python 3, `yt-dlp`, and `ffmpeg` (`winget install Python.Python.3.13 yt-dlp.yt-dlp Gyan.FFmpeg` or `scoop install python yt-dlp ffmpeg`).
+### Playback, Lyrics & Library Management
+- Full-bleed live synced lyrics from Spotify's bottom-bar Lyrics button, with click-to-seek and automatic handoff on mixed playlists.
+- Multi-source lyrics lookup across local `.lrc` sidecars, LRCLIB (including artist aliases for leaks), NetEase, and lyrics.ovh, plus a built-in `.lrc` editor.
+- Convert albums or selections to M4A/MP3 asynchronously while collapsing matching FLAC + M4A pairs into one library entry.
+- Drag-to-reorder album tracklists with multi-disc dividers, main-artist filtering with a Features toggle, and clickable local artists across Spotify.
 
-```powershell
-git clone https://github.com/rvyyv-n/spotivault.git
-cd spotivault
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+### Tagging & Power Tools
+- Auto-tag messy tracks and pull high-resolution cover art using Gemini, Groq, OpenRouter, local Ollama, or free databases (Genius, iTunes, Deezer, MusicBrainz).
+- Embed lossless tags and square cover art directly inside WAV files without touching the audio samples.
+- Built-in Local Preview mini-player with mutual Spotify auto-pause, Track Technical Inspector, and side-by-side Duplicate Resolver.
+- Opt-in Wi-Fi Send to Phone: generate a temporary local-network QR code to transfer any track or album ZIP straight to your phone.
+
+## How It Works & Privacy
+
+SpotiVault runs three lightweight pieces locally on your machine:
+
+```text
+Spotify Sidebar App & Quick-Drop Extension  <──>  Local Companion (127.0.0.1:48721)  <──>  Your Folders, yt-dlp & FFmpeg
 ```
 
-**Installer flags:**
-- `.\install.ps1 -Link` (`--link`) — create directory junctions instead of copying (ideal for live edits; no admin required)
-- `.\install.ps1 -NoAgent` (`--no-agent`) — skip registering the background logon Scheduled Task
-- `.\install.ps1 -InstallDeps` (`--install-deps`) — auto-install missing Python / `yt-dlp` / `ffmpeg` via `winget`
+- **Local-only background service:** The installer registers a background companion (`SpicetifyLocalVaultCompanion` on Windows, LaunchAgent on macOS, `systemd --user` on Linux) bound strictly to `127.0.0.1:48721`—never exposed to your network unless you explicitly open a temporary Wi-Fi QR transfer.
+- **Zero telemetry:** Nothing phones home. Outbound requests happen only for URLs you download, lyrics lookups, free metadata/artwork searches, or an AI provider API key you configure in Settings.
 
-### macOS & Linux
-Requires [Spicetify](https://spicetify.app), Python 3, `yt-dlp`, and `ffmpeg` (`brew install yt-dlp ffmpeg` on macOS, or your distro package manager on Linux).
+## Reference & Help
 
-```bash
-git clone https://github.com/rvyyv-n/spotivault.git
-cd spotivault
-chmod +x install.sh
-./install.sh
-```
+<details>
+<summary>Configuration (AI tagging, YouTube cookies &amp; output folders)</summary>
 
-**Installer flags:**
-- `./install.sh --link` — symlink files instead of copying
-- `./install.sh --no-agent` — skip installing the background service (macOS LaunchAgent / Linux `systemd --user` unit)
+Open **Local Vault → ⋯ → Settings** to configure:
+- **Folders:** Watched music directories, download directory, and an optional separate Spotify-ready M4A output folder.
+- **Downloads & Cookies:** Default audio format, optional `-14 LUFS` normalization, and YouTube authentication (`None`, browser cookies, or Netscape `cookies.txt`).
+- **AI & Tagging:** Choose a free cloud provider (Gemini, Groq, OpenRouter), local Ollama, or zero-key music databases only. Config and SQLite index live in `~/.config/spicetify-local-vault/`.
 
-> [!TIP]
-> In **Spotify → Settings → Your Library → Local Files**, add your Local Vault folder (default: `~/Music/Spotify Local Files` on macOS/Linux, `%USERPROFILE%\Music\Spotify Local Files` on Windows—configurable in **Local Vault → Settings**). Installing SpotiVault never modifies your active Spicetify theme.
+</details>
 
-### Uninstall / Revert
+<details id="troubleshooting">
+<summary>Troubleshooting</summary>
 
-```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -File .\revert.ps1
-```
+- **Companion shows offline:** Check `http://127.0.0.1:48721/api/health` in your browser. On Windows, restart the `SpicetifyLocalVaultCompanion` scheduled task; on macOS/Linux, reload the LaunchAgent or `spicetify-local-vault.service`.
+- **Tracks don't play in Spotify:** Confirm the folder is added under **Spotify → Settings → Local Files** (use the Sync Doctor banner if shown). If lossless FLAC/WAV files won't play on your Spotify build, click **Convert to M4A**.
+- **YouTube downloads fail with sign-in / bot errors:** Enable YouTube cookies in **Settings → Downloads & Cookies**. On Windows, Chrome and Edge lock their cookie database—use **Firefox** or export a Netscape `cookies.txt` file.
+- **Changes don't appear after updating:** Run `spicetify apply -n` and press `Ctrl+Shift+R` (`Cmd+Shift+R` on macOS) inside Spotify to clear cached custom-app files.
 
-```bash
-# macOS & Linux
-./revert.sh
-```
+</details>
 
----
-
-## Keyboard Shortcuts
+<details>
+<summary>Keyboard shortcuts</summary>
 
 | Shortcut | Action |
 | --- | --- |
 | `/` or `Ctrl+F` / `Cmd+F` | Focus library search |
 | `Ctrl+V` / `Cmd+V` | Quick-inspect a copied music URL in Add Music |
-| `Space` | Play / pause Local Preview (scoped cleanly so it won't clash with Spotify playback) |
+| `Space` | Play or pause Local Preview |
 | `Ctrl+A` / `Cmd+A` | Select all visible tracks |
-| `Delete` | Move selected tracks to Recycle Bin / Trash (with in-app confirmation) |
+| `Delete` | Move selected tracks to Recycle Bin / Trash |
 | `Esc` | Close active modal, menu, or search |
 
----
+</details>
 
-## Architecture
+<details>
+<summary>Development &amp; architecture</summary>
 
-SpotiVault runs with **zero external Python packages** and **zero frontend bundler**:
+SpotiVault has zero third-party Python dependencies and zero frontend build step:
 
 ```text
 spotivault/
-├── local-vault-companion/       # Python stdlib HTTP server (127.0.0.1:48721)
-│   ├── server.py                # REST API, range audio streaming & 3s stat-only watcher
-│   ├── library_index.py         # Non-blocking ffprobe scan, SQLite index & FLAC+M4A pairing
-│   ├── media_engine.py          # yt-dlp downloads, async ffmpeg conversion, WAV ID3v2 art & preview cache
-│   ├── link_resolver.py         # Cross-platform catalog link resolver (Qobuz, Tidal, Apple, Spotify, etc.)
-│   ├── metadata_ai.py           # Hybrid AI (Gemini/Groq/OpenRouter/Ollama) & music DB lookup
-│   ├── lyrics.py                # Parallel LRCLIB + NetEase + lyrics.ovh fetcher & sidecar .lrc engine
-│   ├── qr_transfer.py           # Pure-stdlib ISO/IEC 18004 QR SVG encoder & ephemeral LAN file/ZIP server
-│   ├── config.py                # Persistent config & Spotify Local Files Sync Doctor
-│   └── platform_utils.py        # Windows/macOS/Linux tool resolution, locked-file retries & pickers
-├── spicetify-apps/local-vault/  # Modular Spicetify CustomApp (native manifest.json subfiles)
-│   ├── index.js                 # Main app shell & Library views (Tracks, Albums, Artists, Folders)
-│   ├── api-and-spotify.js       # Companion client, paginated Spotify index & route history
-│   ├── ui-primitives.js         # Memoized TrackRow, LiveLyricsView, PreviewMiniPlayer & menus
-│   ├── modals.js                # Tabbed Settings, Tag Editor, AI Review, QR, Lyrics, Inspector & Dupes
-│   ├── add-music.js             # Inline search, URL inspection, drag-drop staging & download queue
-│   ├── style.css                # Adaptive dark/light styling (Liquid Glass & stock Spotify)
-│   └── manifest.json            # Spicetify CustomApp manifest & subfiles order
-├── spicetify-extensions/
-│   └── local-vault-quickdrop.js # Global URL drop, clickable local artists, skip recovery & Lyrics button
+├── local-vault-companion/       # Python stdlib HTTP server, SQLite index, watcher, yt-dlp/ffmpeg, AI, lyrics & QR
+├── spicetify-apps/local-vault/  # Modular Spicetify CustomApp (index, api-and-spotify, ui-primitives, modals, add-music)
+├── spicetify-extensions/        # Global URL drop, clickable local artists, skip recovery & bottom-bar Lyrics button
 ├── images/                      # Brand logo SVG, demo WebP & gallery screenshots
-├── docs/roadmap.md              # Completed passes & engineering history
-├── tests/                       # 66 Python unit tests + Node frontend bundle & perf suite
+├── docs/roadmap.md              # Completed passes & history
+├── tests/                       # Python unit tests + Node frontend bundle & perf suite
 └── install.{ps1,sh} / revert.{ps1,sh}
 ```
 
-### Verification
-
+Run the test suites:
 ```bash
 python -m unittest discover -s tests
 node tests/test_frontend_perf.mjs
 ```
 
----
+</details>
 
-## Credits
-- Originally forked and split from [mujtaba-jpj/spicetify-local-vault-liquid-glass](https://github.com/mujtaba-jpj/spicetify-local-vault-liquid-glass) under the MIT License.
-- Powered by [Spicetify](https://spicetify.app), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org), and [LRCLIB](https://lrclib.net).
+## Disclaimer & Credits
+
+Use SpotiVault only with audio and content you have the right to download and store locally, and respect platform terms and copyright laws.
+
+Originally forked and split from [mujtaba-jpj/spicetify-local-vault-liquid-glass](https://github.com/mujtaba-jpj/spicetify-local-vault-liquid-glass). Powered by [Spicetify](https://spicetify.app), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org), and [LRCLIB](https://lrclib.net). Licensed under the [MIT License](LICENSE).
