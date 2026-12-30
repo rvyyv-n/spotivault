@@ -1,9 +1,17 @@
-# Local upstream reference clone (never push or mix with our repo)
-upstream-liquid-glass/
-
-# Python & macOS artifacts
+# Python & build artifacts
 __pycache__/
 *.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Node & local tools
+node_modules/
+
+# OS & runtime byproducts
 .DS_Store
+Thumbs.db
 *.log
 *.db
+*.bak
