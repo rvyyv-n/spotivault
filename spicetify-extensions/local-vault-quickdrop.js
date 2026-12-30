@@ -1151,11 +1151,114 @@
     } catch {}
   }
 
+  // Shared in-memory lyrics cache (bounded 30 entries) for 0ms instant Live Lyrics open
+  if (!(window.__LV_LYRICS_CACHE__ instanceof Map)) {
+    window.__LV_LYRICS_CACHE__ = new Map();
+  }
+  const _prewarmInflight = new Set();
+
+  function parseLocalUriMeta(uri) {
+    const s = String(uri || "");
+    if (!s.startsWith("spotify:local:")) return null;
+    const parts = s.slice("spotify:local:".length).split(":");
+    if (parts.length < 4) return null;
+    const dec = (v) => {
+      try {
+        return decodeURIComponent(String(v || "").replace(/\+/g, " ")).trim();
+      } catch {
+        return String(v || "").trim();
+      }
+    };
+    return {
+      artist: dec(parts[0]),
+      album: dec(parts[1]),
+      title: dec(parts[2]),
+      duration: Number(parts[3]) || 0,
+    };
+  }
+
+  function lyricsCacheKey(artist, title) {
+    return `${String(artist || "").trim().toLowerCase()}::${String(title || "").trim().toLowerCase()}`;
+  }
+
+  function storeLyricsCache(key, uri, payload) {
+    const cache = window.__LV_LYRICS_CACHE__;
+    if (!(cache instanceof Map) || !payload) return;
+    if (cache.size > 40) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    if (key) cache.set(key, payload);
+    if (uri) cache.set(uri, payload);
+    if (payload.track_id) cache.set(`id:${payload.track_id}`, payload);
+  }
+
+  function prewarmLyricsForItem(itemOrUri) {
+    try {
+      if (typeof fetch !== "function") return;
+      const uri = typeof itemOrUri === "string" ? itemOrUri : String(itemOrUri?.uri || "");
+      const parsed = parseLocalUriMeta(uri);
+      const title = (typeof itemOrUri === "object" && itemOrUri?.name) || parsed?.title || "";
+      const artist =
+        (typeof itemOrUri === "object" &&
+          Array.isArray(itemOrUri?.artists) &&
+          itemOrUri.artists.map((a) => a?.name).filter(Boolean).join(", ")) ||
+        parsed?.artist ||
+        "";
+      const album = (typeof itemOrUri === "object" && itemOrUri?.album?.name) || parsed?.album || "";
+      const duration =
+        (typeof itemOrUri === "object" && Number(itemOrUri?.duration?.milliseconds)
+          ? Math.round(Number(itemOrUri.duration.milliseconds) / 1000)
+          : parsed?.duration || 0);
+      if (!title) return;
+
+      const cKey = lyricsCacheKey(artist, title);
+      const cache = window.__LV_LYRICS_CACHE__;
+      if (cache?.has(cKey) || (uri && cache?.has(uri)) || _prewarmInflight.has(cKey)) return;
+      _prewarmInflight.add(cKey);
+
+      const qs = new URLSearchParams({
+        title,
+        artist,
+        album,
+        duration: String(duration || 0),
+        auto_fetch: "1",
+        save: "1",
+      });
+      fetch(`http://127.0.0.1:48721/api/lyrics/lookup?${qs.toString()}`)
+        .then((res) => (res && res.ok && typeof res.json === "function" ? res.json() : null))
+        .then((data) => {
+          if (data && data.ok) {
+            storeLyricsCache(cKey, uri, data);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          _prewarmInflight.delete(cKey);
+        });
+    } catch {}
+  }
+
+  function prewarmNextQueueTrack(curUri) {
+    try {
+      const q = window.__LV_ACTIVE_QUEUE__;
+      if (!q?.items?.length || !curUri) return;
+      const idx = q.items.findIndex((it) => it?.uri === curUri);
+      if (idx >= 0 && idx + 1 < q.items.length) {
+        const nextUri = q.items[idx + 1]?.uri;
+        if (nextUri && String(nextUri).startsWith("spotify:local:")) {
+          prewarmLyricsForItem(nextUri);
+        }
+      }
+    } catch {}
+  }
+
   function toggleLocalVaultLyrics() {
     const history = Spicetify.Platform?.History;
     if (!history) return;
     const curPath = history.location?.pathname || "";
     if (curPath === "/local-vault/lyrics") {
+      document.documentElement.classList.remove("lv-lyrics-open");
       const ret = window.__LV_LYRICS_RETURN_PATH__;
       window.__LV_LYRICS_RETURN_PATH__ = null;
       if (ret && ret !== "/local-vault/lyrics") {
@@ -1167,6 +1270,7 @@
       }
     } else {
       window.__LV_LYRICS_RETURN_PATH__ = curPath + (history.location?.search || "");
+      document.documentElement.classList.add("lv-lyrics-open");
       history.push("/local-vault/lyrics");
     }
   }
@@ -1174,7 +1278,8 @@
   function syncPlayingLocalClass(force = false) {
     try {
       const st = Spicetify.Platform?.PlayerAPI?.getState?.();
-      const curUri = String(st?.item?.uri || Spicetify.Player?.data?.item?.uri || "");
+      const item = st?.item || Spicetify.Player?.data?.item;
+      const curUri = String(item?.uri || "");
       const isLocal = isCurrentTrackLocal(st);
 
       // Avoid scanning the right sidebar DOM on every playback/seek/volume tick
@@ -1182,14 +1287,31 @@
         return;
       }
       const wasLocal = _lastPlayingIsLocal;
+      const uriChanged = curUri !== _lastPlayingUri;
       _lastPlayingUri = curUri;
       _lastPlayingIsLocal = isLocal;
 
       document.documentElement.classList.toggle("lv-playing-local", isLocal);
       syncLocalLyricsButton(isLocal);
+
+      // Seamless native lyrics handoff when a mixed playlist transitions between Spotify <-> Local Vault
+      if (uriChanged && curUri) {
+        const curPath = Spicetify.Platform?.History?.location?.pathname || "";
+        if (isLocal && curPath === "/lyrics") {
+          Spicetify.Platform?.History?.replace?.("/local-vault/lyrics");
+        } else if (!isLocal && curPath === "/local-vault/lyrics") {
+          Spicetify.Platform?.History?.replace?.("/lyrics");
+        }
+      }
+
       clearTimeout(_rightArtistTagTimer);
       if (isLocal) {
         tagRightSidebarLocalArtistNodes(st);
+        // Background pre-warm so clicking the Lyrics mic opens in 0ms (no spinner!)
+        if (item) prewarmLyricsForItem(item);
+        if ((Spicetify.Platform?.History?.location?.pathname || "") === "/local-vault/lyrics") {
+          prewarmNextQueueTrack(curUri);
+        }
         _rightArtistTagTimer = setTimeout(() => {
           const latest = Spicetify.Platform?.PlayerAPI?.getState?.();
           tagRightSidebarLocalArtistNodes(latest);

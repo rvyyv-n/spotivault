@@ -319,13 +319,40 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                     duration = 0.0
                 auto_fetch = query.get("auto_fetch", ["1"])[0] != "0"
                 force_refetch = query.get("force", ["0"])[0] == "1"
+                save_fetched = query.get("save", ["0"])[0] == "1"
+
+                # Fast-match against indexed local library so background pre-warm reads/writes local .lrc sidecars
+                track_obj: dict[str, Any] = {"title": title, "artist": artist, "album": album, "duration": duration}
+                matched_id: str | None = None
+                if title:
+                    try:
+                        cfg = load_config()
+                        snap = INDEX.get_library_snapshot(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
+                        t_low = title.strip().lower()
+                        a_low = artist.strip().lower()
+                        for tr in snap.get("tracks") or []:
+                            tr_t = str(tr.get("title") or "").strip().lower()
+                            if tr_t != t_low:
+                                continue
+                            tr_a = str(tr.get("artist") or "").strip().lower()
+                            if a_low and tr_a and a_low not in tr_a and tr_a not in a_low:
+                                continue
+                            tr_d = float(tr.get("duration") or 0)
+                            if duration > 0 and tr_d > 0 and abs(tr_d - duration) > 8.0:
+                                continue
+                            track_obj = tr
+                            matched_id = str(tr.get("id") or "")
+                            break
+                    except Exception:
+                        pass
+
                 info = get_or_fetch_track_lyrics(
-                    {"title": title, "artist": artist, "album": album, "duration": duration},
+                    track_obj,
                     auto_fetch=auto_fetch,
-                    save_fetched=False,
+                    save_fetched=save_fetched and bool(track_obj.get("path")),
                     force_refetch=force_refetch,
                 )
-                self._send_json({"ok": True, **info})
+                self._send_json({"ok": True, **({"track_id": matched_id} if matched_id else {}), **info})
                 return
 
             if path.startswith("/api/tracks/") and path.endswith("/lyrics"):

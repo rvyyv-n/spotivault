@@ -2394,6 +2394,10 @@ function LyricsModal({ track, onSaved, onClose }) {
       setHasSidecar(Boolean(res.has_sidecar));
       setStatusMsg(res.has_sidecar ? "Saved .lrc sidecar file next to audio." : "Removed empty .lrc sidecar.");
       notify(res.has_sidecar ? "Lyrics .lrc saved" : "Lyrics .lrc removed");
+      if (window.__LV_LYRICS_CACHE__ instanceof Map) {
+        window.__LV_LYRICS_CACHE__.delete(`id:${track.id}`);
+        window.__LV_LYRICS_CACHE__.delete(`${String(track.artist || "").trim().toLowerCase()}::${String(track.title || "").trim().toLowerCase()}`);
+      }
       onSaved?.();
     } catch (err) {
       setStatusMsg(`Error: ${err.message}`);

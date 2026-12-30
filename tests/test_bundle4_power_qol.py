@@ -201,11 +201,30 @@ class LyricsTests(unittest.TestCase):
                 "fetch_netease_lyrics",
                 return_value={"found": True, "synced_lyrics": "[00:02.00] NetEase line", "plain_lyrics": "NetEase line", "source": "netease"},
             ),
-            mock.patch.object(lrc_mod, "fetch_ovh_lyrics") as mocked_ovh,
+            mock.patch.object(
+                lrc_mod,
+                "fetch_ovh_lyrics",
+                return_value={"found": True, "synced_lyrics": "", "plain_lyrics": "Plain OVH\nLine 2\nLine 3", "source": "lyrics.ovh"},
+            ),
         ):
             res = lrc_mod.fetch_lyrics_multi_source("Rare Song", "Kanye West", duration=180.0)
             self.assertTrue(res["found"])
+            # Synced NetEase beats plain lyrics.ovh when run in parallel
             self.assertEqual(res["source"], "netease")
+
+        # Fast path: LRCLIB synced hit short-circuits without calling NetEase or OVH
+        with (
+            mock.patch.object(
+                lrc_mod,
+                "fetch_lrclib_lyrics",
+                return_value={"found": True, "synced_lyrics": "[00:01.00] Fast", "plain_lyrics": "Fast", "source": "lrclib"},
+            ),
+            mock.patch.object(lrc_mod, "fetch_netease_lyrics") as mocked_ne,
+            mock.patch.object(lrc_mod, "fetch_ovh_lyrics") as mocked_ovh,
+        ):
+            fast_res = lrc_mod.fetch_lyrics_multi_source("Fast Song", "Frank Ocean", duration=200.0)
+            self.assertEqual(fast_res["source"], "lrclib")
+            self.assertEqual(mocked_ne.call_count, 0)
             self.assertEqual(mocked_ovh.call_count, 0)
 
         with (

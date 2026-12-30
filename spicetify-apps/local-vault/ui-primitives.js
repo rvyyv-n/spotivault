@@ -2076,25 +2076,68 @@ function LiveLyricsView({
   const displayDuration = Number(activeTrack?.duration) || (Number(spotifyItem?.duration?.milliseconds) || 0) / 1000;
   const coverUrl = activeTrack?.artwork_url ? `${API_BASE}${activeTrack.artwork_url}` : null;
   const trackKey = activeTrack?.id || spotifyItem?.uri || `${displayArtist}::${displayTitle}`;
+  const textCacheKey = `${String(displayArtist || "").trim().toLowerCase()}::${String(displayTitle || "").trim().toLowerCase()}`;
 
+  const readCachedLyrics = React.useCallback(() => {
+    const cache = window.__LV_LYRICS_CACHE__;
+    if (!(cache instanceof Map)) return null;
+    if (activeTrack?.id && cache.has(`id:${activeTrack.id}`)) return cache.get(`id:${activeTrack.id}`);
+    if (spotifyItem?.uri && cache.has(spotifyItem.uri)) return cache.get(spotifyItem.uri);
+    if (displayTitle && cache.has(textCacheKey)) return cache.get(textCacheKey);
+    return null;
+  }, [activeTrack?.id, spotifyItem?.uri, displayTitle, textCacheKey]);
+
+  const writeCachedLyrics = React.useCallback(
+    (payload) => {
+      if (!(window.__LV_LYRICS_CACHE__ instanceof Map)) window.__LV_LYRICS_CACHE__ = new Map();
+      const cache = window.__LV_LYRICS_CACHE__;
+      if (cache.size > 40) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      if (activeTrack?.id) cache.set(`id:${activeTrack.id}`, payload);
+      if (spotifyItem?.uri) cache.set(spotifyItem.uri, payload);
+      if (displayTitle) cache.set(textCacheKey, payload);
+    },
+    [activeTrack?.id, spotifyItem?.uri, displayTitle, textCacheKey]
+  );
+
+  const [lyricsData, setLyricsData] = React.useState(() => readCachedLyrics()); // { synced, lines, source, has_sidecar }
   const [loading, setLoading] = React.useState(false);
-  const [lyricsData, setLyricsData] = React.useState(null); // { synced, lines, source, has_sidecar }
   const [posMs, setPosMs] = React.useState(0);
   const [refetching, setRefetching] = React.useState(false);
   const lineRefs = React.useRef([]);
   const userScrollPauseUntilRef = React.useRef(0);
   const lastActiveIdxRef = React.useRef(-1);
+  const didInitialScrollRef = React.useRef(false);
+  const prevRevisionRef = React.useRef(lyricsRevision);
   const reqIdRef = React.useRef(0);
 
   const loadLyrics = React.useCallback(
-    async (force = false) => {
+    async (force = false, bypassCache = false) => {
       const reqId = ++reqIdRef.current;
       if (!displayTitle && !activeTrack?.id) {
         setLyricsData(null);
+        setLoading(false);
         return;
       }
-      if (force) setRefetching(true);
-      else setLoading(true);
+      if (!force && !bypassCache) {
+        const cached = readCachedLyrics();
+        if (cached) {
+          setLyricsData(cached);
+          setLoading(false);
+          return;
+        }
+      }
+      // Delay loading indicator 200ms so fast local .lrc sidecar reads (~5ms) never flash a spinner
+      let loadingTimer = null;
+      if (force) {
+        setRefetching(true);
+      } else {
+        loadingTimer = setTimeout(() => {
+          if (reqId === reqIdRef.current) setLoading(true);
+        }, 200);
+      }
       try {
         let res;
         if (activeTrack?.id) {
@@ -2108,30 +2151,43 @@ function LiveLyricsView({
             album: displayAlbum,
             duration: String(Math.round(displayDuration || 0)),
             auto_fetch: "1",
+            save: "1",
             ...(force ? { force: "1" } : {}),
           });
           res = await api(`/api/lyrics/lookup?${qs.toString()}`);
         }
         if (reqId !== reqIdRef.current) return;
+        writeCachedLyrics(res);
         setLyricsData(res);
       } catch {
         if (reqId !== reqIdRef.current) return;
         setLyricsData({ synced: false, lines: [], source: "none", has_sidecar: false });
       } finally {
+        clearTimeout(loadingTimer);
         if (reqId === reqIdRef.current) {
           setLoading(false);
           setRefetching(false);
         }
       }
     },
-    [activeTrack?.id, displayTitle, displayArtist, displayAlbum, displayDuration]
+    [activeTrack?.id, displayTitle, displayArtist, displayAlbum, displayDuration, readCachedLyrics, writeCachedLyrics]
   );
 
   React.useEffect(() => {
     lastActiveIdxRef.current = -1;
+    didInitialScrollRef.current = false;
     lineRefs.current = [];
-    loadLyrics(false);
-  }, [trackKey, lyricsRevision, loadLyrics]);
+    const revBumped = lyricsRevision !== prevRevisionRef.current;
+    prevRevisionRef.current = lyricsRevision;
+    const cached = !revBumped ? readCachedLyrics() : null;
+    if (cached) {
+      setLyricsData(cached);
+      setLoading(false);
+    } else {
+      setLyricsData(null);
+      loadLyrics(false, revBumped);
+    }
+  }, [trackKey, lyricsRevision, loadLyrics, readCachedLyrics]);
 
   const lines = lyricsData?.lines || [];
   const isSynced = Boolean(lyricsData?.synced && lines.length > 0);
@@ -2192,7 +2248,7 @@ function LiveLyricsView({
     }
   }
 
-  // Smoothly keep the active line centered (respecting manual user scrolling for 4 seconds)
+  // Snap straight to the active verse on initial open, then smoothly track subsequent lines
   React.useEffect(() => {
     if (!isSynced || activeIdx < 0 || activeIdx === lastActiveIdxRef.current) return;
     lastActiveIdxRef.current = activeIdx;
@@ -2200,7 +2256,9 @@ function LiveLyricsView({
     const node = lineRefs.current[activeIdx];
     if (node && typeof node.scrollIntoView === "function") {
       try {
-        node.scrollIntoView({ behavior: "smooth", block: "center" });
+        const isFirst = !didInitialScrollRef.current;
+        didInitialScrollRef.current = true;
+        node.scrollIntoView({ behavior: isFirst ? "auto" : "smooth", block: "center" });
       } catch {}
     }
   }, [activeIdx, isSynced]);
@@ -2311,6 +2369,7 @@ function LiveLyricsView({
       loading &&
         h("div", { className: "lv-lyrics-empty" }, h("div", { style: { fontSize: 18, fontWeight: 600, color: "var(--lv-subtext)" } }, "Loading lyrics…")),
       !loading &&
+        lyricsData !== null &&
         lines.length === 0 &&
         h(
           "div",
