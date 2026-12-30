@@ -1507,7 +1507,7 @@ function getTrackRowComponent() {
       h(
         "div",
         { className: "lv-col-spotify" },
-        uploadJob && uploadJob.status !== "error"
+        cloudImportAvailable !== false && uploadJob && uploadJob.status !== "error"
           ? h(
               "span",
               { className: "lv-imported-pill uploading", title: "Uploading to Spotify's Imported Library" },
@@ -1518,7 +1518,7 @@ function getTrackRowComponent() {
                 ? `${Math.round(uploadJob.uploadProgress * 100)}%`
                 : "Uploading…"
             )
-          : uploadJob && uploadJob.status === "error"
+          : cloudImportAvailable !== false && uploadJob && uploadJob.status === "error"
           ? h(
               "button",
               {

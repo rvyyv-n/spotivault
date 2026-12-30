@@ -1675,24 +1675,21 @@ function LocalVaultApp() {
       const albumTracks = isReorderingThisAlbum
         ? reorderTrackIds.map((id) => tracksById.get(id)).filter(Boolean)
         : baseAlbumTracks;
+      // Only warn/prompt conversion for non-native tracks that Spotify hasn't actually indexed & matched
+      const unplayableTracks = albumTracks.filter((tr) => !tr.spotify_compatible && !resolvedByTrackId.get(tr.id));
+      const unplayableExts = Array.from(new Set(unplayableTracks.map((tr) => String(tr.ext || "").toUpperCase()).filter(Boolean))).join("/");
       const nonNativeTracks = albumTracks.filter((tr) => !tr.spotify_compatible);
-      const nonNativeExts = Array.from(new Set(nonNativeTracks.map((tr) => String(tr.ext || "").toUpperCase()).filter(Boolean))).join("/");
       return h(
         "div",
         null,
         h("button", { className: "lv-btn lv-btn-sm lv-btn-ghost", style: { marginBottom: 12 }, onClick: () => navigateVault({ tab: "albums" }) }, h(Icon, { name: "back", size: 14 }), "Albums"),
         h(
           "div",
-          { className: "lv-detail-hero lv-detail-hero-tinted" },
-          album.artwork_url &&
-            h("div", {
-              className: "lv-hero-ambient",
-              style: { backgroundImage: `url("${API_BASE}${album.artwork_url}")` },
-            }),
+          { className: "lv-detail-hero" },
           h("div", { className: "lv-detail-cover" }, h(SafeArt, { src: album.artwork_url ? `${API_BASE}${album.artwork_url}` : null, iconSize: 48 })),
           h(
             "div",
-            { style: { flex: 1, minWidth: 220, position: "relative", zIndex: 1 } },
+            { style: { flex: 1, minWidth: 220 } },
             h("div", { style: { fontSize: 12, fontWeight: 600, color: "var(--lv-subtext)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 } }, "Album"),
             h("h2", { style: { margin: "0 0 8px", fontSize: 32, fontWeight: 700, letterSpacing: "-0.03em" } }, album.name),
             h(
@@ -1749,13 +1746,13 @@ function LocalVaultApp() {
                 },
                 h(Icon, { name: "playlistAdd", size: 15 })
               ),
-              nonNativeTracks.length > 0 &&
+              unplayableTracks.length > 0 &&
                 h(
                   "button",
                   {
                     type: "button",
                     className: "lv-glass-pill",
-                    onClick: () => handleConvertBatch(nonNativeTracks, "m4a", `Convert "${album.name}" to M4A`),
+                    onClick: () => handleConvertBatch(unplayableTracks, "m4a", `Convert "${album.name}" to M4A`),
                   },
                   h(Icon, { name: "convert", size: 14 }),
                   "Convert Album to M4A"
@@ -1808,14 +1805,14 @@ function LocalVaultApp() {
             )
           )
         ),
-        nonNativeTracks.length > 0 &&
+        unplayableTracks.length > 0 &&
           h(
             "div",
             { className: "lv-banner lv-convert-banner" },
             h(
               "div",
               { style: { fontSize: 13 } },
-              h("strong", null, `${plural(nonNativeTracks.length, "track")} (${nonNativeExts || "Lossless"}) can't play natively in Spotify. `),
+              h("strong", null, `${plural(unplayableTracks.length, "track")} (${unplayableExts || "Lossless"}) aren't playable in Spotify yet. `),
               h("span", { style: { color: "var(--lv-subtext)" } }, "Create Spotify-ready copies in your M4A folder while keeping your lossless originals untouched.")
             ),
             h(
@@ -1826,7 +1823,7 @@ function LocalVaultApp() {
                 {
                   type: "button",
                   className: "lv-btn lv-btn-primary lv-btn-sm",
-                  onClick: () => handleConvertBatch(nonNativeTracks, "m4a", `Convert "${album.name}" to M4A`),
+                  onClick: () => handleConvertBatch(unplayableTracks, "m4a", `Convert "${album.name}" to M4A`),
                 },
                 h(Icon, { name: "convert", size: 13 }),
                 "Convert to M4A"
@@ -1836,7 +1833,7 @@ function LocalVaultApp() {
                 {
                   type: "button",
                   className: "lv-btn lv-btn-sm",
-                  onClick: () => handleConvertBatch(nonNativeTracks, "mp3", `Convert "${album.name}" to MP3`),
+                  onClick: () => handleConvertBatch(unplayableTracks, "mp3", `Convert "${album.name}" to MP3`),
                 },
                 "MP3"
               )
@@ -1990,12 +1987,7 @@ function LocalVaultApp() {
         h("button", { className: "lv-btn lv-btn-sm lv-btn-ghost", style: { marginBottom: 12 }, onClick: () => navigateVault({ tab: "artists" }) }, h(Icon, { name: "back", size: 14 }), "Artists"),
         h(
           "div",
-          { className: "lv-detail-hero lv-detail-hero-tinted" },
-          (artist.portrait_url || artist.artwork_url) &&
-            h("div", {
-              className: "lv-hero-ambient",
-              style: { backgroundImage: `url("${API_BASE}${artist.portrait_url || artist.artwork_url}")` },
-            }),
+          { className: "lv-detail-hero" },
           h(
             "div",
             {
@@ -2013,7 +2005,7 @@ function LocalVaultApp() {
           ),
           h(
             "div",
-            { style: { flex: 1, minWidth: 220, position: "relative", zIndex: 1 } },
+            { style: { flex: 1, minWidth: 220 } },
             h("div", { style: { fontSize: 12, fontWeight: 600, color: "var(--lv-subtext)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 } }, "Artist"),
             h("h2", { style: { margin: "0 0 8px", fontSize: 34, fontWeight: 700, letterSpacing: "-0.03em" } }, artist.name),
             h(

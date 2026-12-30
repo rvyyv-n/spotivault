@@ -1427,7 +1427,7 @@
   margin-top: 3px;
 }
 
-/* Detail Hero (Album & Artist pages — matches Spotify entity header rhythm) */
+/* Detail Hero (Album & Artist pages — clean borderless Spotify/Apple Music header rhythm) */
 .lv-detail-hero {
   position: relative;
   display: flex;
@@ -1437,31 +1437,6 @@
   padding: 6px 0 24px;
   margin-bottom: 14px;
   border-bottom: 1px solid var(--lv-hairline);
-}
-
-.lv-detail-hero-tinted {
-  padding: 18px 20px 24px;
-  border-radius: 18px;
-  overflow: hidden;
-  border: 1px solid var(--lv-hairline);
-  background: var(--lv-surface);
-}
-
-.lv-hero-ambient {
-  position: absolute;
-  inset: -40px;
-  background-size: cover;
-  background-position: center;
-  filter: blur(56px) saturate(150%);
-  opacity: 0.22;
-  pointer-events: none;
-  z-index: 0;
-  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.15) 100%);
-  -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.15) 100%);
-}
-
-html[data-am-mode="light"] .lv-hero-ambient {
-  opacity: 0.14;
 }
 
 .lv-card-meta {
