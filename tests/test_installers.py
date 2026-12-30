@@ -1,4 +1,4 @@
-"""Cross-platform installer, service template, and manifest validation tests (PR 4)."""
+"""Cross-platform installer, service template, and manifest validation tests for SpotiVault."""
 
 from __future__ import annotations
 
@@ -17,14 +17,13 @@ class TestCrossPlatformInstallers(unittest.TestCase):
         manifest_path = REPO_ROOT / "manifest.json"
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertIsInstance(data, list)
-        self.assertEqual(len(data), 2)
-        names = {item["name"] for item in data}
-        self.assertIn("Apple Music Liquid Glass Pro", names)
-        self.assertIn("Local Vault", names)
-        for item in data:
-            tags = set(item.get("tags") or [])
-            for expected in ("macos", "windows", "linux"):
-                self.assertIn(expected, tags, f"{item['name']} missing tag {expected!r}")
+        self.assertEqual(len(data), 1)
+        item = data[0]
+        self.assertEqual(item["name"], "SpotiVault")
+        self.assertTrue((REPO_ROOT / item["preview"]).is_file(), f"Missing preview {item['preview']}")
+        tags = set(item.get("tags") or [])
+        for expected in ("macos", "windows", "linux"):
+            self.assertIn(expected, tags, f"{item['name']} missing tag {expected!r}")
 
     def test_service_templates_valid(self) -> None:
         systemd_tpl = REPO_ROOT / "local-vault-companion" / "spicetify-local-vault.service.template"
@@ -46,22 +45,22 @@ class TestCrossPlatformInstallers(unittest.TestCase):
         revert_sh = (REPO_ROOT / "revert.sh").read_text(encoding="utf-8")
         run_sh = (REPO_ROOT / "local-vault-companion" / "run.sh").read_text(encoding="utf-8")
 
-        # install.sh invariants
+        # install.sh invariants (standalone SpotiVault — must never touch active theme)
         self.assertIn('"$SPICETIFY_BIN" -c', install_sh)
         self.assertIn('"$OS_NAME" == "Darwin"', install_sh)
         self.assertIn('"$OS_NAME" == "Linux"', install_sh)
         self.assertIn("spicetify-local-vault.service.template", install_sh)
-        self.assertIn("--vault-only", install_sh)
-        self.assertIn("--theme-only", install_sh)
         self.assertIn("sleep 0.6", install_sh)
-        self.assertIn("Artist Hero Gradient", install_sh)
-        self.assertNotIn("Ambient Album Aura", install_sh)
+        self.assertNotIn("AppleMusicLiquidGlassPro", install_sh)
+        self.assertNotIn("current_theme", install_sh)
 
-        # revert.sh invariants
+        # revert.sh invariants (standalone SpotiVault — must never remove or reset active theme)
         self.assertIn('"$SPICETIFY_BIN" -c', revert_sh)
-        self.assertIn("AppleMusicLiquidGlassPro", revert_sh)
-        self.assertIn('config current_theme ""', revert_sh)
         self.assertIn("spicetify-local-vault.service", revert_sh)
+        self.assertIn("custom_apps local-vault-", revert_sh)
+        self.assertIn("extensions local-vault-quickdrop.js-", revert_sh)
+        self.assertNotIn("AppleMusicLiquidGlassPro", revert_sh)
+        self.assertNotIn("current_theme", revert_sh)
 
         # run.sh expanded PATH
         self.assertIn("${HOME}/.local/bin", run_sh)
@@ -109,20 +108,23 @@ class TestCrossPlatformInstallers(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"PowerShell parse errors in {script_name}: {proc.stderr}")
 
-        # Verify key features in install.ps1 and revert.ps1
+        # Verify standalone SpotiVault features in install.ps1 and revert.ps1
         install_ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
         revert_ps1 = (REPO_ROOT / "revert.ps1").read_text(encoding="utf-8")
-        for flag in ("$VaultOnly", "$ThemeOnly", "$NoTheme", "$Link", "$NoAgent", "--vault-only", "--theme-only"):
+        for flag in ("$Link", "$NoAgent", "$InstallDeps", "--link", "--no-agent", "--install-deps"):
             self.assertIn(flag, install_ps1)
         self.assertIn("New-Item -ItemType Junction", install_ps1)
         self.assertIn("Register-ScheduledTask", install_ps1)
         self.assertIn("pythonw.exe", install_ps1)
         self.assertIn("-Encoding Unicode", install_ps1)
         self.assertIn("backup apply", install_ps1)
+        self.assertNotIn("AppleMusicLiquidGlassPro", install_ps1)
+        self.assertNotIn("current_theme", install_ps1)
         self.assertIn("local-vault-companion*server.py*", revert_ps1)
-        self.assertIn("AppleMusicLiquidGlassPro", revert_ps1)
-        self.assertIn("PSVersionTable.PSVersion", revert_ps1)
-        self.assertIn("current_theme $emptyVal color_scheme $emptyVal", revert_ps1)
+        self.assertIn("custom_apps local-vault-", revert_ps1)
+        self.assertIn("extensions local-vault-quickdrop.js-", revert_ps1)
+        self.assertNotIn("AppleMusicLiquidGlassPro", revert_ps1)
+        self.assertNotIn("current_theme", revert_ps1)
 
 
 if __name__ == "__main__":

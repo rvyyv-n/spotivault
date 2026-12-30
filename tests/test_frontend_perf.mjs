@@ -192,19 +192,7 @@ function testLocalVaultRoutes() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Verify theme.js MutationObserver ignores timer text ticks & skips .lv-root covers
-// ---------------------------------------------------------------------------
-function testThemeMutationPerfGuards() {
-  const src = fs.readFileSync(path.join(repoRoot, "themes/AppleMusicLiquidGlassPro/theme.js"), "utf8");
-  assert.ok(src.includes('img.closest(".lv-root")'), "theme.js must skip forced getComputedStyle cover walks inside .lv-root");
-  assert.ok(src.includes('classList.contains("am-local-vault")'), "theme.js clearHomeTintBars must short-circuit on Local Vault");
-  assert.ok(src.includes('playback-position'), "theme.js MutationObserver must ignore playback timer mutations");
-  assert.ok(src.includes("n.nodeType === 1"), "theme.js MutationObserver must ignore text-only childList mutations");
-  console.log("PASS: AppleMusicLiquidGlassPro theme.js performance guards verified");
-}
-
-// ---------------------------------------------------------------------------
-// 4. Verify local-vault-quickdrop.js keyboard + hardware media-key skip recovery
+// 3. Verify local-vault-quickdrop.js keyboard + hardware media-key skip recovery
 // ---------------------------------------------------------------------------
 async function testQuickDropKeyboardAndMediaKeySkip() {
   const src = fs.readFileSync(path.join(repoRoot, "spicetify-extensions/local-vault-quickdrop.js"), "utf8");
@@ -616,7 +604,6 @@ async function testQuickDropWindowsMediaKeyGating() {
 
 testQuickDropUpdateMemoization();
 testLocalVaultRoutes();
-testThemeMutationPerfGuards();
 await testQuickDropKeyboardAndMediaKeySkip();
 testUnicodeNormKeyAndWindowsPaths();
 await testQuickDropWindowsMediaKeyGating();

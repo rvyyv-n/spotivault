@@ -56,9 +56,8 @@ if (-not $ConfigIni) {
     $ConfigIni = Join-Path $env:APPDATA "spicetify\config-xpui.ini"
 }
 $SpicetifyDir = Split-Path -Parent $ConfigIni
-$BackupFile = Join-Path $env:USERPROFILE ".config\spicetify-local-vault\backup\config-xpui.ini.original"
 
-Write-Host "==> Stopping & removing Local Vault companion background service (if installed)..."
+Write-Host "==> Stopping & removing SpotiVault companion background service (if installed)..."
 $TaskName = "SpicetifyLocalVaultCompanion"
 try {
     $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -86,31 +85,18 @@ try {
     }
 } catch {}
 
-Write-Host "==> Removing only Local Vault & AppleMusicLiquidGlassPro files..."
+Write-Host "==> Removing SpotiVault files (leaving your active theme untouched)..."
 Remove-DestinationSafely -TargetPath (Join-Path $SpicetifyDir "CustomApps\local-vault")
 Remove-DestinationSafely -TargetPath (Join-Path $SpicetifyDir "Extensions\local-vault-quickdrop.js")
-Remove-DestinationSafely -TargetPath (Join-Path $SpicetifyDir "Themes\AppleMusicLiquidGlassPro")
 
-if (Test-Path -LiteralPath $BackupFile) {
-    Write-Host "==> Restoring your exact original Spicetify config-xpui.ini..."
-    Copy-Item -LiteralPath $BackupFile -Destination $ConfigIni -Force
-    Remove-Item -LiteralPath $BackupFile -Force
-} else {
-    Write-Host "==> No backup file found; cleanly un-registering Local Vault & theme entries..."
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    & $SpicetifyBin config custom_apps local-vault-
-    & $SpicetifyBin config extensions local-vault-quickdrop.js-
-    $curTheme = (& $SpicetifyBin config current_theme 2>$null | Out-String).Trim()
-    if ($curTheme -eq "AppleMusicLiquidGlassPro") {
-        # Windows PowerShell 5.1 / PS <7.3 drops bare "" args for native executables; PS 7.3+ passes "" natively
-        $emptyVal = if ($PSVersionTable.PSVersion.Major -lt 7 -or ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 3)) { '""' } else { "" }
-        & $SpicetifyBin config current_theme $emptyVal color_scheme $emptyVal
-    }
-    $ErrorActionPreference = $prevEap
-}
+Write-Host "==> Un-registering SpotiVault from Spicetify..."
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $SpicetifyBin config custom_apps local-vault-
+& $SpicetifyBin config extensions local-vault-quickdrop.js-
+$ErrorActionPreference = $prevEap
 
-Write-Host "==> Re-applying your original Spicetify setup..."
+Write-Host "==> Re-applying Spicetify..."
 $prevEapApply = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $SpicetifyBin apply
@@ -123,5 +109,5 @@ if ($applyExit -ne 0) {
 }
 
 Write-Host ""
-Write-Host "Reverted! Your original Spicetify theme, apps, and extensions are back exactly as before." -ForegroundColor Green
+Write-Host "Removed SpotiVault! Your Spicetify theme, other apps, and extensions remain untouched." -ForegroundColor Green
 Write-Host "(Any audio files you downloaded remain untouched in your Local Files folder.)"

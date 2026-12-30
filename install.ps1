@@ -1,8 +1,5 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$VaultOnly,
-    [switch]$ThemeOnly,
-    [switch]$NoTheme,
     [switch]$Link,
     [switch]$NoAgent,
     [switch]$InstallDeps,
@@ -15,9 +12,6 @@ $ErrorActionPreference = "Stop"
 
 foreach ($arg in $ExtraArgs) {
     switch ($arg) {
-        "--vault-only"   { $VaultOnly = $true }
-        "--theme-only"   { $ThemeOnly = $true }
-        "--no-theme"     { $NoTheme = $true }
         "--link"         { $Link = $true }
         "--no-agent"     { $NoAgent = $true }
         "--install-deps" { $InstallDeps = $true }
@@ -32,9 +26,6 @@ foreach ($arg in $ExtraArgs) {
 if ($Help) {
     @"
 Usage: .\install.ps1 [options]
-  -VaultOnly    (--vault-only)    Install Local Vault app, extension, and companion only (skip theme)
-  -ThemeOnly    (--theme-only)    Install Apple Music Liquid Glass Pro theme only (skip Local Vault)
-  -NoTheme      (--no-theme)      Install theme files without switching your active Spicetify theme
   -Link         (--link)          Create directory junctions instead of copying (great for live edits; no admin needed)
   -NoAgent      (--no-agent)      Skip creating the background logon task for the companion server
   -InstallDeps  (--install-deps)  Attempt to auto-install missing Python / yt-dlp / ffmpeg via winget
@@ -43,16 +34,8 @@ Usage: .\install.ps1 [options]
     exit 0
 }
 
-if ($VaultOnly -and $ThemeOnly) {
-    Write-Error "Cannot combine -VaultOnly (--vault-only) and -ThemeOnly (--theme-only)."
-    exit 1
-}
-
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$InstallVault = -not $ThemeOnly
-$InstallThemeFiles = -not $VaultOnly
-$ApplyTheme = (-not $VaultOnly) -and (-not $NoTheme)
-$InstallAgent = (-not $ThemeOnly) -and (-not $NoAgent)
+$InstallAgent = -not $NoAgent
 
 function Find-SpicetifyBinary {
     $cmd = Get-Command spicetify -ErrorAction SilentlyContinue
@@ -232,77 +215,57 @@ if ((Test-Path -LiteralPath $ConfigIni) -and (-not (Test-Path -LiteralPath $Back
     Write-Host "==> Backed up original Spicetify config to $BackupFile"
 }
 
-# 4. Prerequisite checks for Local Vault Companion
-$PyInfo = $null
-if ($InstallVault) {
-    $PyInfo = Find-PythonExecutables
-    $YtDlpBin = Find-ToolBinary -Name "yt-dlp"
-    $FfmpegBin = Find-ToolBinary -Name "ffmpeg"
-    $FfprobeBin = Find-ToolBinary -Name "ffprobe"
+# 4. Prerequisite checks for SpotiVault Companion
+$PyInfo = Find-PythonExecutables
+$YtDlpBin = Find-ToolBinary -Name "yt-dlp"
+$FfmpegBin = Find-ToolBinary -Name "ffmpeg"
+$FfprobeBin = Find-ToolBinary -Name "ffprobe"
 
-    $missing = @()
-    if (-not $PyInfo.Python) { $missing += "python" }
-    if (-not $YtDlpBin) { $missing += "yt-dlp" }
-    if (-not $FfmpegBin -or -not $FfprobeBin) { $missing += "ffmpeg" }
+$missing = @()
+if (-not $PyInfo.Python) { $missing += "python" }
+if (-not $YtDlpBin) { $missing += "yt-dlp" }
+if (-not $FfmpegBin -or -not $FfprobeBin) { $missing += "ffmpeg" }
 
-    if ($missing.Count -gt 0) {
-        Write-Host ""
-        Write-Warning ("Missing companion prerequisites: " + ($missing -join ", "))
-        $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
-        if ($InstallDeps -and $wingetCmd) {
-            Write-Host "==> Installing missing prerequisites via winget..."
-            if ($missing -contains "python") { & winget install -e --id Python.Python.3.13 --accept-package-agreements --accept-source-agreements }
-            if ($missing -contains "yt-dlp") { & winget install -e --id yt-dlp.yt-dlp --accept-package-agreements --accept-source-agreements }
-            if ($missing -contains "ffmpeg") { & winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements }
-            $PyInfo = Find-PythonExecutables
-        } else {
-            Write-Host "    Install via winget:"
-            if ($missing -contains "python") { Write-Host "      winget install -e --id Python.Python.3.13" }
-            if ($missing -contains "yt-dlp") { Write-Host "      winget install -e --id yt-dlp.yt-dlp" }
-            if ($missing -contains "ffmpeg") { Write-Host "      winget install -e --id Gyan.FFmpeg" }
-            Write-Host "    Or via Scoop:"
-            Write-Host ("      scoop install " + ($missing -join " "))
-            Write-Host "    (Re-run with -InstallDeps to install missing tools via winget automatically.)"
-        }
+if ($missing.Count -gt 0) {
+    Write-Host ""
+    Write-Warning ("Missing companion prerequisites: " + ($missing -join ", "))
+    $wingetCmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($InstallDeps -and $wingetCmd) {
+        Write-Host "==> Installing missing prerequisites via winget..."
+        if ($missing -contains "python") { & winget install -e --id Python.Python.3.13 --accept-package-agreements --accept-source-agreements }
+        if ($missing -contains "yt-dlp") { & winget install -e --id yt-dlp.yt-dlp --accept-package-agreements --accept-source-agreements }
+        if ($missing -contains "ffmpeg") { & winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements }
+        $PyInfo = Find-PythonExecutables
+    } else {
+        Write-Host "    Install via winget:"
+        if ($missing -contains "python") { Write-Host "      winget install -e --id Python.Python.3.13" }
+        if ($missing -contains "yt-dlp") { Write-Host "      winget install -e --id yt-dlp.yt-dlp" }
+        if ($missing -contains "ffmpeg") { Write-Host "      winget install -e --id Gyan.FFmpeg" }
+        Write-Host "    Or via Scoop:"
+        Write-Host ("      scoop install " + ($missing -join " "))
+        Write-Host "    (Re-run with -InstallDeps to install missing tools via winget automatically.)"
     }
 }
 
-# 5. Copy or link files into Spicetify
+# 5. Copy or link SpotiVault files into Spicetify (leaves your active theme untouched)
 $CustomAppsDir = Join-Path $SpicetifyDir "CustomApps"
 $ExtensionsDir = Join-Path $SpicetifyDir "Extensions"
-$ThemesDir = Join-Path $SpicetifyDir "Themes"
-New-Item -ItemType Directory -Path $CustomAppsDir, $ExtensionsDir, $ThemesDir -Force | Out-Null
+New-Item -ItemType Directory -Path $CustomAppsDir, $ExtensionsDir -Force | Out-Null
 
-if ($InstallVault) {
-    Write-Host "==> Installing Local Vault Custom App..."
-    Install-VaultItem -Source (Join-Path $RootDir "spicetify-apps\local-vault") -Destination (Join-Path $CustomAppsDir "local-vault") -IsDirectory $true -UseLink $Link
+Write-Host "==> Installing SpotiVault Custom App..."
+Install-VaultItem -Source (Join-Path $RootDir "spicetify-apps\local-vault") -Destination (Join-Path $CustomAppsDir "local-vault") -IsDirectory $true -UseLink $Link
 
-    Write-Host "==> Installing Local Vault Quick-Drop Extension..."
-    Install-VaultItem -Source (Join-Path $RootDir "spicetify-extensions\local-vault-quickdrop.js") -Destination (Join-Path $ExtensionsDir "local-vault-quickdrop.js") -IsDirectory $false -UseLink $Link
-}
+Write-Host "==> Installing SpotiVault Quick-Drop Extension..."
+Install-VaultItem -Source (Join-Path $RootDir "spicetify-extensions\local-vault-quickdrop.js") -Destination (Join-Path $ExtensionsDir "local-vault-quickdrop.js") -IsDirectory $false -UseLink $Link
 
-if ($InstallThemeFiles) {
-    Write-Host "==> Installing Apple Music Liquid Glass Pro Theme..."
-    Install-VaultItem -Source (Join-Path $RootDir "themes\AppleMusicLiquidGlassPro") -Destination (Join-Path $ThemesDir "AppleMusicLiquidGlassPro") -IsDirectory $true -UseLink $Link
-}
-
-# 6. Configure Spicetify
+# 6. Configure Spicetify (without touching your active theme)
 Write-Host "==> Configuring Spicetify..."
 $prevEapCfg = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-if ($InstallVault) {
-    & $SpicetifyBin config custom_apps local-vault
-    if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config custom_apps returned $LASTEXITCODE" }
-    & $SpicetifyBin config extensions local-vault-quickdrop.js
-    if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config extensions returned $LASTEXITCODE" }
-}
-
-if ($ApplyTheme) {
-    & $SpicetifyBin config current_theme AppleMusicLiquidGlassPro color_scheme Dark
-    if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config current_theme returned $LASTEXITCODE" }
-    & $SpicetifyBin config inject_css 1 inject_theme_js 1 replace_colors 1 overwrite_assets 1
-    if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config theme flags returned $LASTEXITCODE" }
-}
+& $SpicetifyBin config custom_apps local-vault
+if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config custom_apps returned $LASTEXITCODE" }
+& $SpicetifyBin config extensions local-vault-quickdrop.js
+if ($LASTEXITCODE -ne 0) { Write-Warning "spicetify config extensions returned $LASTEXITCODE" }
 $ErrorActionPreference = $prevEapCfg
 
 # 7. Install Windows per-user background service (Scheduled Task -> Startup VBS fallback)
@@ -310,7 +273,7 @@ if ($InstallAgent) {
     if (-not $PyInfo -or -not $PyInfo.PythonW) {
         Write-Warning "Python 3 not found yet; skipping companion background service setup. Install Python 3 and re-run .\install.ps1."
     } else {
-        Write-Host "==> Installing Windows background service for Local Vault Companion..."
+        Write-Host "==> Installing Windows background service for SpotiVault Companion..."
         New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
         $ServerPy = Join-Path $RootDir "local-vault-companion\server.py"
         $PythonW = $PyInfo.PythonW
@@ -324,7 +287,7 @@ if ($InstallAgent) {
             $action = New-ScheduledTaskAction -Execute $PythonW -Argument $ArgString -WorkingDirectory (Split-Path -Parent $ServerPy)
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-            Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description "Spicetify Local Vault Companion HTTP server (127.0.0.1:48721)" -Force | Out-Null
+            Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description "SpotiVault Companion HTTP server (127.0.0.1:48721)" -Force | Out-Null
             $taskRegistered = $true
             Write-Host "    Registered per-user Scheduled Task: $TaskName (AtLogon, zero console window)"
         } catch {
@@ -375,12 +338,6 @@ if ($applyExit -ne 0) {
 
 Write-Host ""
 Write-Host "All set!" -ForegroundColor Green
-if ($InstallVault) {
-    Write-Host '1. Open Spotify — click the Local Vault button in the search bar.'
-    Write-Host '2. In Spotify Settings -> Your Library -> Local Files, make sure your Local Vault'
-    Write-Host '   folder (default: %USERPROFILE%\Music\Spotify Local Files) is added as a source.'
-}
-if ($ApplyTheme) {
-    Write-Host '3. Click the colored glass dot in the top-right nav capsule to customize Liquid Glass'
-    Write-Host '   accents, Glass Clarity (Liquid / Frosted / Clear), and Artist Hero Gradient.'
-}
+Write-Host '1. Open Spotify — click the SpotiVault button in the search bar.'
+Write-Host '2. In Spotify Settings -> Your Library -> Local Files, make sure your SpotiVault'
+Write-Host '   folder (default: %USERPROFILE%\Music\Spotify Local Files) is added as a source.'

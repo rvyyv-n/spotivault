@@ -32,6 +32,8 @@
     style.id = "lv-nav-swap-style";
     style.textContent = [
       '[data-lv-replaced="1"] { display: none !important; }',
+      'html.lv-in-searchbar #global-nav-bar .custom-navlink[aria-label="SpotiVault"],',
+      'html.lv-in-searchbar #global-nav-bar .custom-navlink[title="SpotiVault"],',
       'html.lv-in-searchbar #global-nav-bar .custom-navlink[aria-label="Local Vault"],',
       'html.lv-in-searchbar #global-nav-bar .custom-navlink[title="Local Vault"] { display: none !important; }',
       "#global-nav-bar #lv-search-browse-btn {",
@@ -230,7 +232,7 @@
         lvNavTipEl = document.createElement("div");
         lvNavTipEl.id = "lv-nav-tooltip";
         lvNavTipEl.setAttribute("role", "tooltip");
-        lvNavTipEl.textContent = "Local Vault";
+        lvNavTipEl.textContent = "SpotiVault";
         document.body.appendChild(lvNavTipEl);
       }
       const r = anchor.getBoundingClientRect();
@@ -257,6 +259,7 @@
       const label = (btn.getAttribute("aria-label") || btn.title || "").trim().toLowerCase();
       const svg = btn.querySelector("svg")?.innerHTML || "";
       const isLocalVault =
+        label === "spotivault" ||
         label === "local vault" ||
         svg.includes("M4 15.5A3.5") ||
         svg.includes("M12 2.25a.9.9") ||
@@ -306,7 +309,7 @@
       lvNavBtn = document.createElement("button");
       lvNavBtn.id = "lv-search-browse-btn";
       lvNavBtn.type = "button";
-      lvNavBtn.setAttribute("aria-label", "Local Vault");
+      lvNavBtn.setAttribute("aria-label", "SpotiVault");
       lvNavBtn.addEventListener("mouseenter", () => scheduleNavTooltip(lvNavBtn));
       lvNavBtn.addEventListener("mousedown", (e) => {
         e.preventDefault();
@@ -469,7 +472,7 @@
       "transition:opacity 0.18s ease",
     ].join(";");
     overlay.innerHTML =
-      '<div style="font-size:26px;font-weight:700;letter-spacing:-0.02em">Drop Music Link into Local Vault</div>' +
+      '<div style="font-size:26px;font-weight:700;letter-spacing:-0.02em">Drop Music Link into SpotiVault</div>' +
       '<div style="font-size:14px;opacity:0.78">Inspect best available quality & choose MP3 / M4A / WAV / FLAC</div>';
     document.body.appendChild(overlay);
     return overlay;
@@ -538,9 +541,9 @@
     window.__LOCAL_VAULT_PENDING_URL__ = url;
     try {
       Spicetify.Platform.History.push("/local-vault");
-      Spicetify.showNotification("Opening link in Local Vault…");
+      Spicetify.showNotification("Opening link in SpotiVault…");
     } catch {
-      Spicetify.showNotification("Click the download button in the search bar to open Local Vault");
+      Spicetify.showNotification("Click the download button in the search bar to open SpotiVault");
     }
   });
 
@@ -1159,7 +1162,7 @@
     chooserEl.id = "lv-artist-chooser";
     const head = document.createElement("div");
     head.className = "lv-ac-head";
-    head.textContent = "Open in Local Vault";
+    head.textContent = "Open in SpotiVault";
     chooserEl.appendChild(head);
     for (const name of clean.slice(0, 6)) {
       const btn = document.createElement("button");

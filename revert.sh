@@ -2,7 +2,6 @@
 set -euo pipefail
 
 OS_NAME="$(uname -s)"
-BACKUP_FILE="${HOME}/.config/spicetify-local-vault/backup/config-xpui.ini.original"
 PLIST_DEST="${HOME}/Library/LaunchAgents/com.spicetify.localvault.plist"
 SYSTEMD_UNIT_DEST="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/spicetify-local-vault.service"
 
@@ -26,10 +25,9 @@ if [[ -n "$CONFIG_INI" ]]; then
   SPICETIFY_DIR="$(dirname "$CONFIG_INI")"
 else
   SPICETIFY_DIR="${HOME}/.config/spicetify"
-  CONFIG_INI="${SPICETIFY_DIR}/config-xpui.ini"
 fi
 
-echo "==> Stopping & removing Local Vault companion background service (if installed)..."
+echo "==> Stopping & removing SpotiVault companion background service (if installed)..."
 if [[ "$OS_NAME" == "Darwin" && -f "$PLIST_DEST" ]]; then
   launchctl bootout "gui/$(id -u)" "$PLIST_DEST" 2>/dev/null || launchctl unload "$PLIST_DEST" 2>/dev/null || true
   rm -f "$PLIST_DEST"
@@ -45,28 +43,17 @@ elif [[ "$OS_NAME" == "Linux" && -f "$SYSTEMD_UNIT_DEST" ]]; then
   echo "    Removed $SYSTEMD_UNIT_DEST"
 fi
 
-echo "==> Removing only Local Vault & AppleMusicLiquidGlassPro files..."
+echo "==> Removing SpotiVault files (leaving your active theme untouched)..."
 rm -rf "${SPICETIFY_DIR}/CustomApps/local-vault"
 rm -f "${SPICETIFY_DIR}/Extensions/local-vault-quickdrop.js"
-rm -rf "${SPICETIFY_DIR}/Themes/AppleMusicLiquidGlassPro"
 
-if [[ -f "$BACKUP_FILE" ]]; then
-  echo "==> Restoring your exact original Spicetify config-xpui.ini..."
-  cp "$BACKUP_FILE" "$CONFIG_INI"
-  rm -f "$BACKUP_FILE"
-else
-  echo "==> No backup file found; cleanly un-registering Local Vault & theme entries via spicetify config..."
-  "$SPICETIFY_BIN" config custom_apps local-vault- || true
-  "$SPICETIFY_BIN" config extensions local-vault-quickdrop.js- || true
-  CUR_THEME="$("$SPICETIFY_BIN" config current_theme 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ "$CUR_THEME" == "AppleMusicLiquidGlassPro" ]]; then
-    "$SPICETIFY_BIN" config current_theme "" color_scheme "" || true
-  fi
-fi
+echo "==> Un-registering SpotiVault from Spicetify..."
+"$SPICETIFY_BIN" config custom_apps local-vault- || true
+"$SPICETIFY_BIN" config extensions local-vault-quickdrop.js- || true
 
-echo "==> Re-applying your original Spicetify setup..."
+echo "==> Re-applying Spicetify..."
 "$SPICETIFY_BIN" apply
 
 echo ""
-echo "Reverted! Your original Spicetify theme, apps, and extensions are back exactly as before."
+echo "Removed SpotiVault! Your Spicetify theme, other apps, and extensions remain untouched."
 echo "(Any audio files you downloaded remain untouched in your Local Files folder.)"

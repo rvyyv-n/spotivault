@@ -5818,7 +5818,7 @@
         setImportAi(EMPTY_IMPORT_AI);
         const count = res.imported_count || payloadItems.length;
         const firstTitle = isSingle ? importMeta.title || picked[0]?.title : null;
-        notify(firstTitle ? `Imported "${firstTitle}" into Local Vault` : `Imported ${plural(count, "track")} into Local Vault`);
+        notify(firstTitle ? `Imported "${firstTitle}" into SpotiVault` : `Imported ${plural(count, "track")} into SpotiVault`);
         if ((res.errors || []).length) {
           notify(`${res.errors.length} file(s) had import errors`, true);
         }
@@ -6136,7 +6136,7 @@
       if (fallbackNotify) {
         navigateVault({ tab: "tracks", trackFilter: "all" }, { replace });
         setSearch(raw);
-        notify(`Showing Local Vault tracks matching "${raw}"`);
+        notify(`Showing SpotiVault tracks matching "${raw}"`);
       }
       return false;
     }
@@ -8052,7 +8052,7 @@
         h(
           "div",
           null,
-          h("h1", { className: "lv-title" }, "Local Vault"),
+          h("h1", { className: "lv-title" }, "SpotiVault"),
           h(
             "p",
             { className: "lv-subtitle" },
