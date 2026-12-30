@@ -4,7 +4,7 @@
 
 # SpotiVault
 
-**Your local music vault, streaming-link downloader, AI metadata tagger, and live synced lyrics engine—built natively inside Spotify.**
+**Local music vault, link downloader, AI tagger, and synced lyrics inside Spotify.**
 
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-181B18?style=flat-square" alt="Platform: Windows, macOS, Linux">
