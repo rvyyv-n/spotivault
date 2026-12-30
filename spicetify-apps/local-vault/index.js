@@ -1,4 +1,4 @@
-/* Local Vault — Native Spotify + Apple Music Liquid Glass Pro Custom App
+/* SpotiVault — Native Spotify Local Files Custom App
  * - Drop/paste YouTube, SoundCloud, Bandcamp, or playlist URLs -> inspect best format & choose output
  * - Native Spotify playback (context + live now-playing equalizer), right-click & ... menus with Add to Playlist
  * - Custom Liquid Glass sorting + clickable column headers + searchable Artist/Album comboboxes

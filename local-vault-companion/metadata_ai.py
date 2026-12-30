@@ -28,7 +28,7 @@ from typing import Any
 
 from config import CONFIG_DIR
 
-USER_AGENT = "SpicetifyLocalVault/1.2 (https://github.com/mujtaba-jpj/spicetify-local-vault-liquid-glass)"
+USER_AGENT = "SpotiVault/1.2 (https://github.com/rvyyv-n/spotivault)"
 METADATA_CACHE_FILE = CONFIG_DIR / "metadata-cache.json"
 CACHE_TTL_SEC = 7 * 24 * 3600  # 7 days
 MAX_DISK_CACHE_ENTRIES = 600

@@ -21,7 +21,7 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 PREVIEW_BOT_UA = "facebookexternalhit/1.1"
-API_UA = "SpicetifyLocalVault/1.2 (https://github.com/mujtaba-jpj/spicetify-local-vault-liquid-glass)"
+API_UA = "SpotiVault/1.2 (https://github.com/rvyyv-n/spotivault)"
 
 SERVICE_LABELS: dict[str, str] = {
     "qobuz": "Qobuz",
