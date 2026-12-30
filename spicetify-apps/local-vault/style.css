@@ -84,9 +84,10 @@
 .lv-root {
   position: relative;
   min-height: 100%;
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 24px 32px 140px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 24px var(--content-spacing, 28px) 140px;
   color: var(--lv-text);
   font-family: var(--lv-font);
   box-sizing: border-box;
