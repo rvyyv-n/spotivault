@@ -1241,6 +1241,18 @@ class LibraryIndex:
                     if pk in artist_groups:
                         artist_raw_variants[pk].add(part)
 
+        # Track which artists are main artists / authors (primary_artist on >=1 track or canonical artist of >=1 album)
+        main_artist_track_counts: dict[str, int] = defaultdict(int)
+        for t in tracks:
+            p = (t.get("primary_artist") or "").strip().lower()
+            if p:
+                main_artist_track_counts[p] += 1
+        main_album_artist_keys: set[str] = {
+            (alb.get("artist") or "").strip().lower()
+            for alb in albums
+            if (alb.get("artist") or "").strip()
+        }
+
         artists = []
         for art_k, items in artist_groups.items():
             counts = artist_name_counts[art_k]
@@ -1254,10 +1266,14 @@ class LibraryIndex:
             distinct_albums = sorted({x["album"] for x in items if x["album"] and x["album"].strip().lower() not in loose_single_buckets})
             album_ids = sorted({track_to_album_id[x["id"]] for x in items if x["id"] in track_to_album_id})
             raw_variants = sorted(artist_raw_variants.get(art_k) or {canon_name})
+            main_tc = int(main_artist_track_counts.get(art_k, 0))
+            is_main = bool(main_tc > 0 or art_k in main_album_artist_keys)
             artists.append(
                 {
                     "id": hashlib.sha1(canon_name.lower().encode()).hexdigest()[:14],
                     "name": canon_name,
+                    "is_main_artist": is_main,
+                    "main_track_count": main_tc,
                     "track_count": len(items),
                     "album_count": len(album_ids),
                     "albums": distinct_albums,
@@ -1270,7 +1286,7 @@ class LibraryIndex:
                     "added_at": max(x["added_at"] for x in items),
                 }
             )
-        artists.sort(key=lambda a: (-a["track_count"], a["name"].lower()))
+        artists.sort(key=lambda a: (0 if a["is_main_artist"] else 1, -a["track_count"], a["name"].lower()))
 
         # Folders summary (deduplicated via path_key so Windows case variants merge cleanly)
         folder_counts: dict[str, int] = defaultdict(int)
@@ -1324,6 +1340,7 @@ class LibraryIndex:
                 "album_count": len(albums),
                 "singles_count": len(single_track_ids),
                 "artist_count": len(artists),
+                "main_artist_count": sum(1 for a in artists if a.get("is_main_artist")),
                 "total_size": total_size,
                 "total_duration": round(total_duration, 1),
                 "needs_metadata": needs_metadata,

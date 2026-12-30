@@ -55,6 +55,7 @@ function LocalVaultApp() {
   const [albumView, setAlbumView] = React.useState(initialRoute.albumView); // "albums" | "singles"
   const [artistSort, setArtistSort] = React.useState("tracks");
   const [artistSortDir, setArtistSortDir] = React.useState("desc");
+  const [showFeaturedArtists, setShowFeaturedArtists] = React.useState(false);
 
   const [selectedAlbumId, setSelectedAlbumId] = React.useState(initialRoute.selectedAlbumId);
   const [selectedArtistId, setSelectedArtistId] = React.useState(initialRoute.selectedArtistId);
@@ -1187,8 +1188,16 @@ function LocalVaultApp() {
     return list;
   }, [library.tracks, library.single_track_ids, queryLower]);
 
+  const featuredArtistCount = React.useMemo(
+    () => (library.artists || []).filter((a) => a.is_main_artist === false).length,
+    [library.artists]
+  );
+
   const filteredArtists = React.useMemo(() => {
     let list = [...(library.artists || [])];
+    if (!showFeaturedArtists) {
+      list = list.filter((a) => a.is_main_artist !== false);
+    }
     if (queryLower) {
       list = list.filter((a) => a.name.toLowerCase().includes(queryLower));
     }
@@ -1200,7 +1209,7 @@ function LocalVaultApp() {
       return dir * ((a.track_count || 0) - (b.track_count || 0));
     });
     return list;
-  }, [library.artists, queryLower, artistSort, artistSortDir]);
+  }, [library.artists, showFeaturedArtists, queryLower, artistSort, artistSortDir]);
 
   function handleShufflePlayCollection(tracksList, collectionKey = null) {
     if (!tracksList?.length) return;
@@ -2303,7 +2312,7 @@ function LocalVaultApp() {
           { className: "lv-subtitle" },
           !online && h("span", { className: "lv-dot" }),
           online
-            ? `${plural(stats.track_count || 0, "track")} · ${plural(stats.album_count || 0, "album")} · ${plural(stats.artist_count || 0, "artist")}`
+            ? `${plural(stats.track_count || 0, "track")} · ${plural(stats.album_count || 0, "album")} · ${plural(stats.main_artist_count ?? stats.artist_count ?? 0, "artist")}`
             : "Companion offline"
         )
       ),
@@ -2804,7 +2813,20 @@ function LocalVaultApp() {
               ],
             }),
 
-          // Artists right control: ghost Sort only
+          // Artists right controls: optional Featured toggle (only when featured-only artists exist) + ghost Sort
+          tab === "artists" &&
+            featuredArtistCount > 0 &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: `lv-btn lv-btn-sm ${showFeaturedArtists ? "lv-btn-soft" : "lv-btn-ghost"}`,
+                title: showFeaturedArtists ? "Showing main & featured artists" : "Include featured / guest artists",
+                onClick: () => setShowFeaturedArtists((v) => !v),
+              },
+              showFeaturedArtists ? "Showing All" : `Features (${featuredArtistCount})`
+            ),
+
           tab === "artists" &&
             h(GlassSelect, {
               ghost: true,

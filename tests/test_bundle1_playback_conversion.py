@@ -340,6 +340,52 @@ class SmartFlacM4aPairTests(unittest.TestCase):
         self.assertEqual(pair_map, {})
         self.assertEqual(records, [])
 
+    def test_main_artist_vs_featured_guest_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music_dir = root / "Music"
+            music_dir.mkdir()
+            f1 = music_dir / "Brothers.flac"
+            f1.write_bytes(b"flac-stub")
+
+            index = idx_mod.LibraryIndex(db_path=root / "library.db")
+            self._insert_track(
+                index,
+                {
+                    "path": str(f1),
+                    "filename": f1.name,
+                    "folder": str(music_dir),
+                    "ext": "flac",
+                    "size": 10000,
+                    "mtime_ns": f1.stat().st_mtime_ns,
+                    "duration": 200.0,
+                    "bitrate": 900,
+                    "sample_rate": 44100,
+                    "channels": 2,
+                    "codec": "FLAC",
+                    "title": "Brothers (feat. Ant Clemons)",
+                    "artist": "Kanye West, Ant Clemons",
+                    "album": "Yandhi",
+                    "album_artist": "Kanye West",
+                    "year": "2018",
+                    "genre": "Hip-Hop",
+                    "track_number": 1,
+                    "disc_number": 1,
+                    "comment": "",
+                    "has_artwork": False,
+                    "spotify_compatible": False,
+                    "added_at": int(time.time()),
+                },
+            )
+            snap = index.get_library_snapshot([str(music_dir)], aliases={})
+            by_name = {a["name"]: a for a in snap["artists"]}
+            self.assertIn("Kanye West", by_name)
+            self.assertIn("Ant Clemons", by_name)
+            self.assertTrue(by_name["Kanye West"]["is_main_artist"])
+            self.assertFalse(by_name["Ant Clemons"]["is_main_artist"])
+            self.assertEqual(snap["stats"]["main_artist_count"], 1)
+            self.assertEqual(snap["stats"]["artist_count"], 2)
+
 
 class ConversionManagerAndOutputDirTests(unittest.TestCase):
     def test_convert_track_uses_spotify_ready_folder(self) -> None:
