@@ -2249,6 +2249,11 @@
 }
 
 /* Spotify-Native Full-Page Live Synced Lyrics View (/local-vault/lyrics) */
+html.lv-lyrics-open #main-view .main-topBar-container,
+html.lv-lyrics-open #main-view .main-topBar-container::before {
+  display: none !important;
+}
+
 .lv-root-lyrics {
   max-width: none;
   padding: 12px var(--content-spacing, 28px) 220px;
