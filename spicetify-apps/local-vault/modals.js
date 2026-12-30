@@ -1581,6 +1581,7 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
   const [cleanMsg, setCleanMsg] = React.useState("");
   const [picking, setPicking] = React.useState(null); // "download" | "watched" | "cookies" | null
   const [manualWatchedDir, setManualWatchedDir] = React.useState("");
+  const [confirmOrganizeOpen, setConfirmOrganizeOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
   React.useEffect(() => {
@@ -1759,10 +1760,12 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
     }
   }
 
-  async function handleOrganizeAll() {
-    const sep = osLabels?.pathSep || "/";
-    const cleanBase = String(downloadDir || "").replace(/[\\/]+$/, "");
-    if (!confirm(`Organize all indexed tracks into "${cleanBase}${sep}<Artist>${sep}<Album>${sep}<Track>"?`)) return;
+  function handleOrganizeAll() {
+    setConfirmOrganizeOpen(true);
+  }
+
+  async function executeOrganizeAll() {
+    setConfirmOrganizeOpen(false);
     setBusy(true);
     try {
       const res = await api("/api/tracks/organize", {
@@ -2164,7 +2167,19 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
             h("button", { type: "button", className: "lv-btn lv-btn-primary", disabled: busy, onClick: handleSave }, busy ? "Saving…" : "Save")
           )
         )
-      )
+      ),
+      confirmOrganizeOpen &&
+        (() => {
+          const sep = osLabels?.pathSep || "/";
+          const cleanBase = String(downloadDir || "").replace(/[\\/]+$/, "");
+          return h(ConfirmModal, {
+            title: "Organize Library Folders",
+            message: `Move all indexed tracks into "${cleanBase}${sep}<Artist>${sep}<Album>${sep}<Track>"?`,
+            confirmLabel: "Organize",
+            onCancel: () => setConfirmOrganizeOpen(false),
+            onConfirm: executeOrganizeAll,
+          });
+        })()
     )
   );
 }

@@ -48,7 +48,7 @@ Active backlog and handoff for standalone **SpotiVault**.
 - **Acceptance checks:** `node --check` on every module, `node tests/test_frontend_perf.mjs` passes (including exact Spicetify `manifest.json` `subfiles` concatenation check).
 
 ### Pass 3 — Backend Performance, Concurrency & Resilience
-- [ ] **Backend perf:** Run `ffprobe` scanning outside the SQLite write lock with batch upsert, reuse a shared SSL context, and eliminate Windows IPv6 fallback delay when probing local Ollama.
-- [ ] **Concurrency & Windows file-lock safety:** Remove duplicate metadata flush thread, guard cache/rate-limit state under one lock, add retry-with-backoff helper for locked files, and fix art-cache eviction when fast rewrites keep identical timestamps.
-- [ ] **Frontend perf & pagination:** Skip heavy backdrop blur on flat controls when Liquid Glass isn't active and paginate Spotify imported/synced library fetches past the 1,000-track cap.
-- [ ] **Cleanup & resilience:** Replace fragile hashed/English-only Quick-Drop selectors and replace native browser `confirm()` popups with in-app confirmation modals.
+- [x] **Backend perf:** Run `ffprobe` scanning outside the SQLite write lock with batch upsert, reuse a shared SSL context, and eliminate Windows IPv6 fallback delay when probing local Ollama.
+- [x] **Concurrency & Windows file-lock safety:** Remove duplicate metadata flush thread, guard cache/rate-limit state under one lock, add retry-with-backoff helper for locked files, and fix art-cache eviction when fast rewrites keep identical timestamps.
+- [x] **Frontend perf & pagination:** Skip heavy backdrop blur on flat controls when Liquid Glass isn't active and paginate Spotify imported/synced library fetches past the 1,000-track cap.
+- [x] **Cleanup & resilience:** Replace fragile hashed/English-only Quick-Drop selectors and replace native browser `confirm()` popups with in-app confirmation modals.

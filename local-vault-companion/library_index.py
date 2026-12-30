@@ -32,6 +32,7 @@ from config import (
 )
 from platform_utils import (
     IS_WINDOWS,
+    atomic_replace,
     is_hidden_or_system_dir,
     move_to_trash,
     normalize_path,
@@ -509,6 +510,7 @@ class LibraryIndex:
         updated = 0
         removed = 0
 
+        # Step 1: Read existing index state under a brief lock, then release immediately
         with self._lock, self._connect() as conn:
             existing_by_key: dict[str, tuple[str, int, int]] = {}
             duplicate_db_paths: list[str] = []
@@ -519,33 +521,37 @@ class LibraryIndex:
                 else:
                     existing_by_key[ek] = (row["path"], row["mtime_ns"], row["size"])
 
-            if duplicate_db_paths:
-                conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in duplicate_db_paths])
-                removed += len(duplicate_db_paths)
+        stale_paths = [db_path for ek, (db_path, _mt, _sz) in existing_by_key.items() if ek not in discovered]
 
-            # Remove stale entries no longer on disk or outside watched dirs
-            stale_paths = [db_path for ek, (db_path, _mt, _sz) in existing_by_key.items() if ek not in discovered]
-            if stale_paths:
-                conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in stale_paths])
-                removed += len(stale_paths)
+        # Step 2: Run ffprobe concurrently COMPLETELY OUTSIDE the SQLite lock so HTTP reads never block
+        to_probe: list[tuple[str, str]] = []
+        for fkey, (norm_path, mtime_ns, fsize) in discovered.items():
+            ex = existing_by_key.get(fkey)
+            if force or ex is None or (ex[1], ex[2]) != (mtime_ns, fsize) or ex[0] != norm_path:
+                to_probe.append((fkey, norm_path))
 
-            # Probe new or modified files concurrently (~5x faster on full rescans)
-            to_probe: list[tuple[str, str]] = []
-            for fkey, (norm_path, mtime_ns, fsize) in discovered.items():
-                ex = existing_by_key.get(fkey)
-                if force or ex is None or (ex[1], ex[2]) != (mtime_ns, fsize) or ex[0] != norm_path:
-                    to_probe.append((fkey, norm_path))
+        probed: list[tuple[str, str, dict[str, Any] | None]] = []
+        if to_probe:
+            def _safe_probe(item: tuple[str, str]) -> tuple[str, str, dict[str, Any] | None]:
+                fk, p = item
+                try:
+                    return fk, p, probe_audio_file(p)
+                except Exception:
+                    return fk, p, None
 
-            if to_probe:
-                def _safe_probe(item: tuple[str, str]) -> tuple[str, str, dict[str, Any] | None]:
-                    fk, p = item
-                    try:
-                        return fk, p, probe_audio_file(p)
-                    except Exception:
-                        return fk, p, None
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                probed = list(pool.map(_safe_probe, to_probe))
 
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    probed = list(pool.map(_safe_probe, to_probe))
+        # Step 3: Batch-apply deletes & upserts inside one short SQLite write transaction
+        if duplicate_db_paths or stale_paths or probed:
+            with self._lock, self._connect() as conn:
+                if duplicate_db_paths:
+                    conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in duplicate_db_paths])
+                    removed += len(duplicate_db_paths)
+
+                if stale_paths:
+                    conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in stale_paths])
+                    removed += len(stale_paths)
 
                 for fkey, _path_str, info in probed:
                     if not info:
@@ -559,9 +565,9 @@ class LibraryIndex:
                     else:
                         added += 1
 
-            conn.commit()
-            if added or updated or removed:
-                self._invalidate_cache()
+                conn.commit()
+                if added or updated or removed:
+                    self._invalidate_cache()
 
         return {
             "total": len(discovered),
@@ -1633,9 +1639,12 @@ class LibraryIndex:
             conn.commit()
             self._invalidate_cache()
 
-        # Immediately evict superseded mtime thumbnail so stale art-cache files never accumulate
-        if old_mtime_ns and old_mtime_ns != updated.get("mtime_ns"):
+        # Evict superseded art-cache thumbnail — INCLUDING same-mtime_ns fast rewrites when new art was written
+        new_mtime_ns = int(updated.get("mtime_ns") or 0)
+        if old_mtime_ns and (old_mtime_ns != new_mtime_ns or has_explicit_art or should_inherit):
             get_artwork_cache_path(tid, old_mtime_ns).unlink(missing_ok=True)
+        if new_mtime_ns and (has_explicit_art or should_inherit):
+            get_artwork_cache_path(tid, new_mtime_ns).unlink(missing_ok=True)
 
         # When explicit new artwork is saved on any track of a non-single album, sync full-res art to all siblings!
         if propagate_album_art and has_explicit_art and not is_single_album(new_album):
@@ -2004,12 +2013,12 @@ class LibraryIndex:
                 if is_same_file:
                     # Two-step rename ensures NTFS/APFS updates filename casing reliably
                     tmp_path = src.with_name(f".lv_case_{uuid.uuid4().hex[:8]}{src.suffix}")
-                    os.replace(str(src), str(tmp_path))
+                    atomic_replace(src, tmp_path)
                     try:
                         shutil.move(str(tmp_path), str(dst))
                     except Exception:
                         if tmp_path.exists() and not src.exists():
-                            os.replace(str(tmp_path), str(src))
+                            atomic_replace(tmp_path, src)
                         raise
                 else:
                     try:

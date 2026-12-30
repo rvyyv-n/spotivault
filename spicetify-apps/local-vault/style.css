@@ -23,8 +23,9 @@
   --lv-glass-rim: var(--am-rim, inset 0 0.75px 0 rgba(255, 255, 255, 0.22));
   --lv-glass-shadow-ctl: var(--am-shadow-ctl, 0 6px 20px rgba(0, 0, 0, 0.22));
   --lv-glass-shadow: var(--am-shadow-sheet, 0 20px 52px rgba(0, 0, 0, 0.44));
-  --lv-blur-ctl: var(--am-blur, blur(24px) saturate(190%));
-  --lv-blur-sheet: var(--am-blur-sheet, blur(32px) saturate(190%));
+  /* Skip heavy backdrop-filter compositing on flat controls when Liquid Glass (--am-blur) isn't active */
+  --lv-blur-ctl: var(--am-blur, none);
+  --lv-blur-sheet: var(--am-blur-sheet, blur(18px));
   --lv-success: #30d158;
   --lv-warn: #ff9f0a;
   --lv-danger: #ff453a;

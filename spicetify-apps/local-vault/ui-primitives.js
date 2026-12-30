@@ -1968,3 +1968,67 @@ function PreviewMiniPlayer({
     )
   );
 }
+
+// ---------------------------------------------------------------------------
+// In-App Confirmation Modal (replaces native browser confirm() dialogs)
+// ---------------------------------------------------------------------------
+function ConfirmModal({
+  title = "Confirm",
+  message = "",
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
+  danger = false,
+  onConfirm,
+  onCancel,
+}) {
+  const React = getReact();
+  const h = React.createElement;
+
+  React.useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel?.();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        onConfirm?.();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onConfirm, onCancel]);
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onCancel?.() },
+      h(
+        "div",
+        { className: "lv-sheet lv-modal", style: { width: "min(440px, 92vw)" } },
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 } },
+          h("h2", { style: { margin: 0, fontSize: 17 } }, title),
+          h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onCancel }, h(Icon, { name: "close", size: 14 }))
+        ),
+        h("div", { style: { fontSize: 13.5, color: "var(--lv-subtext)", lineHeight: 1.5, marginBottom: 18, wordBreak: "break-word" } }, message),
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", gap: 8 } },
+          h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: onCancel }, cancelLabel),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `lv-btn ${danger ? "lv-btn-danger" : "lv-btn-primary"}`,
+              onClick: onConfirm,
+            },
+            confirmLabel
+          )
+        )
+      )
+    )
+  );
+}

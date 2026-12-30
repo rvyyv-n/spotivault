@@ -196,6 +196,21 @@ function normalizeSpotifyTrackEntry(it, source, index = null) {
   };
 }
 
+async function fetchAllSpotifyPages(fetchPage, pageSize = 500, maxPages = 30) {
+  const all = [];
+  let offset = 0;
+  for (let page = 0; page < maxPages; page++) {
+    const res = await fetchPage(offset, pageSize);
+    const batch = Array.isArray(res) ? res : res?.data || res?.items || [];
+    if (!batch.length) break;
+    all.push(...batch);
+    const total = Number(res?.totalLength ?? res?.total ?? res?.unfilteredTotalLength ?? 0);
+    offset += batch.length;
+    if (batch.length < pageSize || (total > 0 && offset >= total)) break;
+  }
+  return all;
+}
+
 async function loadSpotifyLocalIndex() {
   const items = [];
   const seenKeys = new Set();
@@ -214,22 +229,24 @@ async function loadSpotifyLocalIndex() {
   };
 
   const fetchImported = async () => {
-    // Exact Spotify 1.3.14 LibraryUserCustomization imported library URI
+    // Exact Spotify 1.3.14 LibraryUserCustomization imported library URI (paginated past 1,000 tracks)
     try {
       const lpApi =
         Spicetify.Platform?.ListPlatformAPI ||
         Spicetify.Platform?.Registry?.resolveNoThrow?.(Symbol.for("ListPlatformAPI"));
       if (lpApi && typeof lpApi.getListContents === "function") {
-        const res = await lpApi.getListContents(SPOTIFY_IMPORTED_URI, { offset: 0, limit: 1000 });
-        const arr = Array.isArray(res) ? res : res?.data || res?.items || [];
+        const arr = await fetchAllSpotifyPages((offset, limit) =>
+          lpApi.getListContents(SPOTIFY_IMPORTED_URI, { offset, limit })
+        );
         if (arr.length > 0) return arr;
       }
     } catch {}
     try {
       const plApi = Spicetify.Platform?.PlaylistAPI;
       if (plApi && typeof plApi.getContents === "function") {
-        const res = await plApi.getContents(SPOTIFY_IMPORTED_URI, { offset: 0, limit: 1000 });
-        return Array.isArray(res) ? res : res?.items || [];
+        return await fetchAllSpotifyPages((offset, limit) =>
+          plApi.getContents(SPOTIFY_IMPORTED_URI, { offset, limit })
+        );
       }
     } catch (err) {
       console.warn("[LocalVault] Imported library query unavailable:", err);
@@ -241,8 +258,9 @@ async function loadSpotifyLocalIndex() {
     try {
       const plApi = Spicetify.Platform?.PlaylistAPI;
       if (plApi && typeof plApi.getContents === "function") {
-        const res = await plApi.getContents("spotify:local-files", { offset: 0, limit: 1000 });
-        return Array.isArray(res) ? res : res?.items || [];
+        return await fetchAllSpotifyPages((offset, limit) =>
+          plApi.getContents("spotify:local-files", { offset, limit })
+        );
       }
     } catch (err) {
       console.warn("[LocalVault] PlaylistAPI(spotify:local-files) unavailable:", err);

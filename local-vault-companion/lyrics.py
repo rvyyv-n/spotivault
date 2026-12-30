@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-_SSL_CONTEXT = ssl.create_default_context()
+from platform_utils import get_shared_ssl_context
+
 _LRC_LINE_RE = re.compile(r"^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
 
 
@@ -86,7 +86,7 @@ def _http_get_json(url: str, timeout: float = 8.0) -> Any:
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=get_shared_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 

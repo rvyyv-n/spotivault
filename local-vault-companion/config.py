@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from platform_utils import normalize_path, path_key
+from platform_utils import atomic_replace, normalize_path, path_key
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -455,7 +455,7 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(current, indent=2))
-            os.replace(tmp_name, CONFIG_FILE)
+            atomic_replace(tmp_name, CONFIG_FILE)
         finally:
             if os.path.exists(tmp_name):
                 try:

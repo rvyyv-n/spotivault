@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from config import CONFIG_DIR
+from platform_utils import atomic_replace, get_shared_ssl_context, is_local_port_open
 
 USER_AGENT = "SpotiVault/1.2 (https://github.com/rvyyv-n/spotivault)"
 METADATA_CACHE_FILE = CONFIG_DIR / "metadata-cache.json"
@@ -66,16 +67,46 @@ COMMA_ARTIST_EXCEPTIONS = {
     "danny brown, jpegmafia",
 }
 
-# Thread-safe persistent metadata/artwork cache + per-provider rate-limit guard
+# Thread-safe persistent metadata/artwork cache + per-provider rate-limit guard (unified under _CACHE_LOCK)
 _CACHE_LOCK = threading.RLock()
-_ITUNES_CACHE: dict[str, list[dict[str, Any]]] = {}
-_GENIUS_CACHE: dict[str, list[dict[str, Any]]] = {}
-_DEEZER_CACHE: dict[str, list[dict[str, Any]]] = {}
-_CAA_CACHE: dict[str, list[dict[str, Any]]] = {}
-_WEB_ART_CACHE: dict[str, list[dict[str, Any]]] = {}
-_ARTIST_PORTRAIT_CACHE: dict[str, list[dict[str, Any]]] = {}
-_MB_ALIAS_CACHE: dict[str, str | None] = {}
-_AI_RESPONSE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+class _LockedDict(dict):
+    """Dict subclass guarding all reads/writes under `_CACHE_LOCK`."""
+
+    def __contains__(self, key: object) -> bool:
+        with _CACHE_LOCK:
+            return super().__contains__(key)
+
+    def __getitem__(self, key: Any) -> Any:
+        with _CACHE_LOCK:
+            return super().__getitem__(key)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        with _CACHE_LOCK:
+            super().__setitem__(key, value)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        with _CACHE_LOCK:
+            return super().get(key, default)
+
+    def pop(self, *args: Any) -> Any:
+        with _CACHE_LOCK:
+            return super().pop(*args)
+
+    def clear(self) -> None:
+        with _CACHE_LOCK:
+            super().clear()
+
+
+_ITUNES_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_GENIUS_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_DEEZER_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_CAA_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_WEB_ART_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_ARTIST_PORTRAIT_CACHE: dict[str, list[dict[str, Any]]] = _LockedDict()
+_MB_ALIAS_CACHE: dict[str, str | None] = _LockedDict()
+_AI_RESPONSE_CACHE: dict[str, dict[str, Any]] = _LockedDict()
 _GEMINI_MODELS_CACHE: list[str] = []
 _DISK_CACHE: dict[str, dict[str, Any]] = {}
 _DISK_CACHE_LOADED = False
@@ -101,7 +132,7 @@ class _RateLimiter:
     """Sliding-window RPM pacer + 429 Retry-After cooldown tracker per provider."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = _CACHE_LOCK
         self._calls: dict[str, deque[float]] = defaultdict(deque)
         self._cooldown_until: dict[str, float] = {}
 
@@ -146,12 +177,15 @@ class _RateLimiter:
             now = time.monotonic()
             dq = self._prune(key, now)
             cd = max(0.0, self._cooldown_until.get(key, 0.0) - now)
-            return {
-                "used_rpm": len(dq),
-                "max_rpm": PROVIDER_RPM_LIMITS.get(key, 30),
-                "cooldown_sec": round(cd, 1),
-                "cache_hits": _CACHE_HITS,
-            }
+            used_rpm = len(dq)
+        with _CACHE_LOCK:
+            hits = _CACHE_HITS
+        return {
+            "used_rpm": used_rpm,
+            "max_rpm": PROVIDER_RPM_LIMITS.get(key, 30),
+            "cooldown_sec": round(cd, 1),
+            "cache_hits": hits,
+        }
 
 
 _RATE_LIMITER = _RateLimiter()
@@ -201,7 +235,7 @@ def _save_disk_cache() -> None:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps(_DISK_CACHE, ensure_ascii=False, separators=(",", ":")))
-                os.replace(tmp, METADATA_CACHE_FILE)
+                atomic_replace(tmp, METADATA_CACHE_FILE)
             finally:
                 if os.path.exists(tmp):
                     try:
@@ -637,9 +671,7 @@ def detect_artist_merge_suggestions(
 # ---------------------------------------------------------------------------
 
 def _build_ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-    return ctx
+    return get_shared_ssl_context()
 
 
 def _http_json(
@@ -1656,14 +1688,19 @@ def lookup_musicbrainz_canonical_artist(artist_name: str) -> str | None:
     key = (artist_name or "").strip().lower()
     if not key or key in GENERIC_ARTISTS:
         return None
-    if key in _MB_ALIAS_CACHE:
-        return _MB_ALIAS_CACHE[key]
-
-    # Respect MusicBrainz 1 req/sec etiquette
-    wait = 1.05 - (time.monotonic() - _LAST_MB_CALL)
+    with _CACHE_LOCK:
+        if key in _MB_ALIAS_CACHE:
+            return _MB_ALIAS_CACHE[key]
+        # Respect MusicBrainz 1 req/sec etiquette safely across threads
+        now_m = time.monotonic()
+        wait = 1.05 - (now_m - _LAST_MB_CALL)
+        if wait > 0:
+            _LAST_MB_CALL = now_m + min(wait, 1.05)
+        else:
+            _LAST_MB_CALL = now_m
+            wait = 0.0
     if wait > 0:
         time.sleep(min(wait, 1.05))
-    _LAST_MB_CALL = time.monotonic()
 
     try:
         q = f'alias:"{artist_name}" OR artist:"{artist_name}"'
@@ -1678,12 +1715,14 @@ def lookup_musicbrainz_canonical_artist(artist_name: str) -> str | None:
                 continue
             alias_names = {a.get("name", "").strip().lower() for a in (art.get("aliases") or [])}
             if key == canon.lower() or key in alias_names:
-                _MB_ALIAS_CACHE[key] = canon
+                with _CACHE_LOCK:
+                    _MB_ALIAS_CACHE[key] = canon
                 return canon
     except Exception:
         return "__MB_TIMEOUT__"
 
-    _MB_ALIAS_CACHE[key] = None
+    with _CACHE_LOCK:
+        _MB_ALIAS_CACHE[key] = None
     return None
 
 
@@ -1691,10 +1730,26 @@ def lookup_musicbrainz_canonical_artist(artist_name: str) -> str | None:
 # AI Provider Detection, Connection Test & Batch Inference
 # ---------------------------------------------------------------------------
 
+def _normalize_ollama_base_url(ollama_url: str | None) -> str:
+    """Normalize local Ollama URL and rewrite localhost -> 127.0.0.1 to avoid Windows IPv6 stall."""
+    raw = (ollama_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(raw)
+    if (parsed.hostname or "").lower() == "localhost":
+        port_part = f":{parsed.port}" if parsed.port else ""
+        netloc = f"127.0.0.1{port_part}"
+        return urllib.parse.urlunparse(parsed._replace(netloc=netloc)).rstrip("/")
+    return raw
+
+
 def detect_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> list[str]:
-    base = (ollama_url or "http://127.0.0.1:11434").rstrip("/")
+    base = _normalize_ollama_base_url(ollama_url)
+    parsed = urllib.parse.urlparse(base)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+    if host in {"127.0.0.1", "localhost", "::1"} and not is_local_port_open(host, port, timeout=0.2):
+        return []
     try:
-        data = _http_json(f"{base}/api/tags", timeout=2.5)
+        data = _http_json(f"{base}/api/tags", timeout=2.0, retries=0)
         models = [m.get("name") for m in (data.get("models") or []) if m.get("name")]
         return models
     except Exception:
@@ -2437,8 +2492,8 @@ def analyze_tracks(
             with ThreadPoolExecutor(max_workers=5) as pool:
                 list(pool.map(_enrich_one, enrich_targets))
 
-        # Persist newly cached lookups asynchronously
-        threading.Thread(target=_save_disk_cache, daemon=True).start()
+        # Persist newly cached lookups via single coalesced flush timer
+        _schedule_disk_cache_flush(delay=0.3)
 
     # Step 4: Build clean diff items
     results: list[dict[str, Any]] = []

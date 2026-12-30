@@ -7,13 +7,71 @@ import datetime
 import locale
 import os
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import Any, IO
+from typing import Any, Callable, IO, TypeVar
 from urllib.parse import quote
+
+_T = TypeVar("_T")
+_SSL_LOCK = threading.Lock()
+_SHARED_SSL_CTX: ssl.SSLContext | None = None
+
+
+def get_shared_ssl_context() -> ssl.SSLContext:
+    """Return a process-wide cached SSLContext (avoids reloading Windows cert stores per request)."""
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is not None:
+        return _SHARED_SSL_CTX
+    with _SSL_LOCK:
+        if _SHARED_SSL_CTX is None:
+            ctx = ssl.create_default_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            _SHARED_SSL_CTX = ctx
+        return _SHARED_SSL_CTX
+
+
+def retry_locked_io(
+    fn: Callable[[], _T],
+    *,
+    retries: int = 5,
+    base_delay: float = 0.05,
+) -> _T:
+    """Retry transient Windows/OS file-lock errors (PermissionError / sharing violation) with backoff."""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except (PermissionError, OSError) as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_lock_err = isinstance(exc, PermissionError) or winerr in {5, 32, 33} or getattr(exc, "errno", None) in {13, 16}
+            if not is_lock_err or attempt >= retries:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
+            attempt += 1
+
+
+def atomic_replace(src: str | Path, dst: str | Path, *, retries: int = 5) -> None:
+    """Atomically replace `dst` with `src`, retrying briefly if Windows holds a transient handle."""
+    retry_locked_io(lambda: os.replace(str(src), str(dst)), retries=retries)
+
+
+def is_local_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    """Fast IPv4-first TCP probe (avoids Windows ~2s IPv6 ::1 fallback stall on localhost)."""
+    probe_host = "127.0.0.1" if host.strip().lower() in {"localhost", "::1", ""} else host.strip()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        return sock.connect_ex((probe_host, int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"

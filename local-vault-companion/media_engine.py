@@ -32,7 +32,9 @@ from link_resolver import (
 )
 from platform_utils import (
     IS_WINDOWS,
+    atomic_replace,
     decode_process_bytes,
+    get_shared_ssl_context,
     normalize_path,
     path_key,
     popen_cmd,
@@ -1144,7 +1146,7 @@ def _normalize_audio_lufs_in_place(file_path: Path) -> None:
     try:
         proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
         if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-            os.replace(tmp_out, file_path)
+            atomic_replace(tmp_out, file_path)
         else:
             tmp_out.unlink(missing_ok=True)
     except Exception:
@@ -1189,7 +1191,7 @@ def save_artist_portrait(
         dest = get_artist_portrait_path(artist_name)
         tmp = dest.with_suffix(".tmp.jpg")
         shutil.copy2(art_file, tmp)
-        os.replace(tmp, dest)
+        atomic_replace(tmp, dest)
         return dest
     finally:
         art_file.unlink(missing_ok=True)
@@ -1277,7 +1279,7 @@ def compact_jpeg_image(
         if proc.returncode == 0 and tmp.exists():
             after_size = tmp.stat().st_size
             if 0 < after_size < before_size:
-                os.replace(tmp, path)
+                atomic_replace(tmp, path)
                 return before_size - after_size
         tmp.unlink(missing_ok=True)
         return 0
@@ -1362,7 +1364,7 @@ def extract_embedded_artwork(file_path: str | Path, track_id: str, mtime_ns: int
     ]
     proc = run_cmd(cmd, capture_output=True, timeout=15)
     if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
-        os.replace(tmp_path, cache_path)
+        atomic_replace(tmp_path, cache_path)
         return cache_path
 
     tmp_path.unlink(missing_ok=True)
@@ -1376,9 +1378,7 @@ def extract_embedded_artwork(file_path: str | Path, track_id: str, mtime_ns: int
 
 
 def _download_image_bytes(url: str) -> bytes | None:
-    import ssl
-    ctx = ssl.create_default_context()
-    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    ctx = get_shared_ssl_context()
     parsed = urllib.parse.urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     headers = {
@@ -1611,7 +1611,7 @@ def _write_wav_id3v2_metadata(path: Path, tags: dict[str, Any], art_file: Path |
             dst_f.seek(4)
             dst_f.write(struct.pack("<I", final_size - 8))
 
-        os.replace(tmp_out, path)
+        atomic_replace(tmp_out, path)
         # Clean up any old Local Vault sidecar cover now that real APIC is embedded inside the WAV
         if jpeg_bytes:
             get_custom_artwork_path(path).unlink(missing_ok=True)
@@ -1690,7 +1690,7 @@ def write_track_metadata(
         if proc.returncode != 0 or not tmp_out.exists():
             raise RuntimeError(f"Metadata update failed: {proc.stderr.strip()}")
 
-        os.replace(tmp_out, path)
+        atomic_replace(tmp_out, path)
 
         # Persist custom square cover art for formats without embedded pic support (e.g. WAV/AIFF)
         custom_art = get_custom_artwork_path(path)
@@ -1782,7 +1782,7 @@ def convert_audio_file(
             tmp_dst.unlink(missing_ok=True)
             raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
         if tmp_dst != dst:
-            os.replace(tmp_dst, dst)
+            atomic_replace(tmp_dst, dst)
     except Exception:
         if tmp_dst != dst:
             tmp_dst.unlink(missing_ok=True)
@@ -1837,7 +1837,7 @@ def get_preview_audio_path(file_path: str | Path, track_id: str, mtime_ns: int =
             if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
                 tmp.unlink(missing_ok=True)
                 return src
-            os.replace(tmp, cached)
+            atomic_replace(tmp, cached)
         except Exception:
             tmp.unlink(missing_ok=True)
             return src

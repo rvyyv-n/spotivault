@@ -120,6 +120,7 @@ function LocalVaultApp() {
   const [lyricsModalTrack, setLyricsModalTrack] = React.useState(null);
   const [inspectorTrack, setInspectorTrack] = React.useState(null);
   const [showDupResolver, setShowDupResolver] = React.useState(false);
+  const [confirmState, setConfirmState] = React.useState(null); // { title, message, confirmLabel, danger, onConfirm }
   const [reorderAlbumId, setReorderAlbumId] = React.useState(null);
   const [reorderTrackIds, setReorderTrackIds] = React.useState([]);
   const [dragTrackId, setDragTrackId] = React.useState(null);
@@ -630,7 +631,7 @@ function LocalVaultApp() {
     }
   }
 
-  async function handleDeleteTracks(tracksList) {
+  function handleDeleteTracks(tracksList) {
     const list = Array.isArray(tracksList) ? tracksList : [tracksList];
     if (!list.length) return;
     const trashNoun = osLabels.trashNoun;
@@ -638,18 +639,26 @@ function LocalVaultApp() {
       list.length === 1
         ? `Move "${list[0].title}" to ${trashNoun}?`
         : `Move ${plural(list.length, "track")} to ${trashNoun}?`;
-    if (!confirm(msg)) return;
-    try {
-      for (const t of list) {
-        await api(`/api/tracks/${encodeURIComponent(t.id)}`, { method: "DELETE" });
-      }
-      notify(`Moved ${plural(list.length, "track")} to ${trashNoun}`);
-      const delSet = new Set(list.map((t) => t.id));
-      setSelectedTrackIds((ids) => ids.filter((id) => !delSet.has(id)));
-      refreshLibrary(false);
-    } catch (err) {
-      notify(err.message, true);
-    }
+    setConfirmState({
+      title: `Move to ${trashNoun}`,
+      message: msg,
+      confirmLabel: `Move to ${trashNoun}`,
+      danger: true,
+      onConfirm: async () => {
+        setConfirmState(null);
+        try {
+          for (const t of list) {
+            await api(`/api/tracks/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+          }
+          notify(`Moved ${plural(list.length, "track")} to ${trashNoun}`);
+          const delSet = new Set(list.map((t) => t.id));
+          setSelectedTrackIds((ids) => ids.filter((id) => !delSet.has(id)));
+          refreshLibrary(false);
+        } catch (err) {
+          notify(err.message, true);
+        }
+      },
+    });
   }
 
   async function handleTrashRedundantDuplicates() {
@@ -1323,7 +1332,8 @@ function LocalVaultApp() {
         qrTransferModal ||
         lyricsModalTrack ||
         inspectorTrack ||
-        showDupResolver
+        showDupResolver ||
+        confirmState
     ),
     filteredTracks,
     selectedTrackIds,
@@ -2933,6 +2943,17 @@ function LocalVaultApp() {
         onTrashTrack: handleDeleteTracks,
         onTrashAllRedundant: handleTrashRedundantDuplicates,
         onClose: () => setShowDupResolver(false),
+      }),
+
+    // In-App Confirmation Modal
+    confirmState &&
+      h(ConfirmModal, {
+        title: confirmState.title,
+        message: confirmState.message,
+        confirmLabel: confirmState.confirmLabel,
+        danger: confirmState.danger,
+        onConfirm: confirmState.onConfirm,
+        onCancel: () => setConfirmState(null),
       }),
 
     // Settings Modal

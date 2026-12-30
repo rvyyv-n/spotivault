@@ -195,7 +195,9 @@ function testSpicetifyModularBundle() {
     "LyricsModal",
     "TrackInspectorModal",
     "DuplicateResolverModal",
+    "ConfirmModal",
     "getTrackRowComponent",
+    "fetchAllSpotifyPages",
     "api",
     "notify",
     "loadSpotifyLocalIndex",
@@ -264,6 +266,12 @@ function testSpicetifyModularBundle() {
   assert.equal(looksLikeMusicUrl("not a url at all"), false);
   assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://music.apple.com/us/album/blonde/1146195596"), true);
   assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://example.com/random"), false);
+
+  // Verify Pass 3 cleanup invariants: zero native confirm() calls and zero hashed Quick-Drop selectors
+  const codeNoComments = combined.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.ok(!/\bconfirm\s*\(/.test(codeNoComments), "Native browser confirm() popups must be replaced with ConfirmModal");
+  const qdSrc = fs.readFileSync(path.join(repoRoot, "spicetify-extensions/local-vault-quickdrop.js"), "utf8");
+  assert.ok(!qdSrc.includes("xWxKc65wzdsgLlhxW_rT"), "Fragile hashed Spotify CSS class must be removed from local-vault-quickdrop.js");
 
   console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
 }
@@ -725,9 +733,30 @@ async function testQuickDropWindowsMediaKeyGating() {
   console.log("PASS: local-vault-quickdrop.js Windows/Linux media-key gating verified");
 }
 
+async function testSpotifyPaginationPast1000() {
+  const apiSrc = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/api-and-spotify.js"), "utf8");
+  const startIdx = apiSrc.indexOf("async function fetchAllSpotifyPages(");
+  const endIdx = apiSrc.indexOf("async function loadSpotifyLocalIndex(");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate fetchAllSpotifyPages in api-and-spotify.js");
+  const mod = { exports: {} };
+  vm.runInNewContext(`${apiSrc.slice(startIdx, endIdx)}\nmodule.exports = { fetchAllSpotifyPages };`, { module: mod });
+  const { fetchAllSpotifyPages } = mod.exports;
+
+  const totalItems = Array.from({ length: 1250 }, (_, i) => ({ uri: `spotify:local:a:b:t${i}:180` }));
+  let pageCalls = 0;
+  const fetched = await fetchAllSpotifyPages(async (offset, limit) => {
+    pageCalls++;
+    return { items: totalItems.slice(offset, offset + limit), totalLength: totalItems.length };
+  }, 500);
+  assert.equal(fetched.length, 1250, "Pagination must load all 1,250 tracks past the 1,000-track cap");
+  assert.equal(pageCalls, 3, "Expected 3 pages of 500 for 1,250 items");
+  console.log("PASS: Spotify library pagination loads 1,250+ tracks across multiple pages");
+}
+
 testQuickDropUpdateMemoization();
 testSpicetifyModularBundle();
 testLocalVaultRoutes();
 await testQuickDropKeyboardAndMediaKeySkip();
 testUnicodeNormKeyAndWindowsPaths();
 await testQuickDropWindowsMediaKeyGating();
+await testSpotifyPaginationPast1000();

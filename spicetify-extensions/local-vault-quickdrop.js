@@ -106,9 +106,8 @@
       "/* Make local file artist names clickable anywhere in Spotify (Now Playing bar, Right Panel & Playlists) */",
       'html.lv-playing-local .main-trackInfo-artists,',
       'html.lv-playing-local .main-trackInfo-artists span:not(:has(a)),',
-      'html.lv-playing-local .xWxKc65wzdsgLlhxW_rT:not(:has(a)),',
-      'html.lv-playing-local .xWxKc65wzdsgLlhxW_rT:not(:has(a)) span,',
       'html.lv-playing-local [data-lv-right-artist="1"],',
+      'html.lv-playing-local [data-testid="context-item-info-subtitles"]:not(:has(a)),',
       'html.lv-playing-local [data-testid="context-item-info-second-row"],',
       'html.lv-playing-local [data-testid="context-item-info-second-row"] span:not(:has(a)),',
       'html.lv-playing-local [data-testid="now-playing-widget-v2-byline"],',
@@ -117,9 +116,8 @@
       "  transition: color 0.14s ease;",
       "}",
       'html.lv-playing-local .main-trackInfo-artists:hover,',
-      'html.lv-playing-local .xWxKc65wzdsgLlhxW_rT:not(:has(a)):hover,',
-      'html.lv-playing-local .xWxKc65wzdsgLlhxW_rT:not(:has(a)):hover span,',
       'html.lv-playing-local [data-lv-right-artist="1"]:hover,',
+      'html.lv-playing-local [data-testid="context-item-info-subtitles"]:not(:has(a)):hover,',
       'html.lv-playing-local [data-testid="context-item-info-second-row"]:hover,',
       'html.lv-playing-local [data-testid="now-playing-widget-v2-byline"]:hover {',
       "  text-decoration: underline !important;",
@@ -185,16 +183,26 @@
   }
 
   function findBrowseButton(nav) {
-    const byTestId = nav.querySelector('[data-testid="browse-button"]');
-    if (byTestId) return byTestId;
+    // Stable testid + Spotify globalNav wrapper class (locale-independent)
+    const byStable = nav.querySelector(
+      '[data-testid="browse-button"], .main-globalNav-browseButtonWrapper button:not(#lv-search-browse-btn)'
+    );
+    if (byStable) return byStable;
     const scope = nav.querySelector('form[role="search"]') || nav.querySelector("form");
     if (!scope) return null;
-    for (const btn of scope.querySelectorAll("button")) {
-      if (btn.id === "lv-search-browse-btn") continue;
-      const label = (btn.getAttribute("aria-label") || btn.title || "").trim().toLowerCase();
-      if (label === "browse" || label.includes("browse")) return btn;
+    const input = scope.querySelector("input");
+    const candidates = Array.from(scope.querySelectorAll("button")).filter(
+      (btn) =>
+        btn.id !== "lv-search-browse-btn" &&
+        btn.type !== "submit" &&
+        !btn.matches('[data-testid="clear-button"], .x-searchInput-searchInputClearIcon')
+    );
+    // Prefer trailing button positioned after the search input (works across all Spotify locales)
+    if (input && candidates.length) {
+      const afterInput = candidates.filter((btn) => Boolean(input.compareDocumentPosition(btn) & 4));
+      if (afterInput.length) return afterInput[afterInput.length - 1];
     }
-    return null;
+    return candidates.length ? candidates[candidates.length - 1] : null;
   }
 
   // Spotify 1.3.13 wraps the Browse button in a single-child <div> that carries BOTH the
@@ -282,7 +290,7 @@
     const browseBtn = findBrowseButton(nav);
     if (!browseBtn) {
       const clearBtn = nav.querySelector(
-        'form[role="search"] [data-testid="clear-button"], form[role="search"] button[aria-label*="clear" i], form button[aria-label*="clear" i]'
+        'form[role="search"] [data-testid="clear-button"], form[role="search"] .x-searchInput-searchInputClearIcon, form .x-searchInput-searchInputClearIcon'
       );
       if (clearBtn) {
         if (lvNavWrap?.isConnected) lvNavWrap.classList.add("lv-search-hidden");
@@ -1017,7 +1025,7 @@
       if (!artists.length) return;
       const artistLowSet = new Set(artists.map((a) => a.toLowerCase()));
       const fullJoined = artists.join(", ").toLowerCase();
-      const sidebars = document.querySelectorAll('.Root__right-sidebar, aside, [aria-label="Now playing view"]');
+      const sidebars = document.querySelectorAll('.Root__right-sidebar, aside, [data-testid="NPV_Panel_OpenDiv"]');
       for (const sb of sidebars) {
         sb.querySelectorAll('[data-encore-id="text"], span[dir="auto"]').forEach((node) => {
           if (node.closest("a[href], button, ul, li")) return;
@@ -1239,11 +1247,9 @@
       if (e.target?.closest?.("a[href], #lv-artist-chooser, .lv-root")) return;
 
       // Case 1: Now Playing Bar OR Right Now-Playing Sidebar local artist click
-      // (Spotify 1.3.14 uses .xWxKc65wzdsgLlhxW_rT in dwp-panel-section.js Right Pane,
-      // .main-trackInfo-artists / context-item-info-second-row / now-playing-widget-v2-byline in Bottom Bar,
-      // plus hash-independent Right Sidebar text matching so future Spotify updates keep working)
+      // (Uses stable data-testid / data-lv-right-artist / semantic class selectors — no hashed CSS classes)
       const subWrap = e.target?.closest?.(
-        '.main-trackInfo-artists, .xWxKc65wzdsgLlhxW_rT, [data-lv-right-artist="1"], [data-testid="context-item-info-second-row"], [data-testid="now-playing-widget-v2-byline"], [data-testid="context-item-info-subtitles"]'
+        '.main-trackInfo-artists, [data-lv-right-artist="1"], [data-testid="context-item-info-second-row"], [data-testid="now-playing-widget-v2-byline"], [data-testid="context-item-info-subtitles"]'
       );
       if (subWrap) {
         const st = Spicetify.Platform?.PlayerAPI?.getState?.();
@@ -1265,7 +1271,7 @@
       }
 
       // Case 1b: Hash-independent fallback for Right Now-Playing Pane artist text
-      const inRightSidebar = e.target?.closest?.('.Root__right-sidebar, aside, [aria-label="Now playing view"]');
+      const inRightSidebar = e.target?.closest?.('.Root__right-sidebar, aside, [data-testid="NPV_Panel_OpenDiv"]');
       if (inRightSidebar && !e.target?.closest?.("button, ul, li")) {
         const st = Spicetify.Platform?.PlayerAPI?.getState?.();
         if (isCurrentTrackLocal(st)) {
