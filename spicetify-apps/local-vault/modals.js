@@ -1550,11 +1550,13 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
   const h = React.createElement;
 
   const [downloadDir, setDownloadDir] = React.useState(config?.download_dir || "");
+  const [spotifyReadyDir, setSpotifyReadyDir] = React.useState(config?.spotify_ready_dir || "");
   const [watchedDirs, setWatchedDirs] = React.useState(config?.watched_dirs || []);
   const [defaultFormat, setDefaultFormat] = React.useState(config?.default_format || "best_spotify");
   const [organize, setOrganize] = React.useState(Boolean(config?.organize_by_artist_album));
   const [embedArt, setEmbedArt] = React.useState(config?.embed_artwork !== false);
   const [cleanTitles, setCleanTitles] = React.useState(config?.clean_titles !== false);
+  const [deduplicatePairs, setDeduplicatePairs] = React.useState(config?.deduplicate_lossless_pairs !== false);
 
   // YouTube / yt-dlp cookies settings
   const [ytCookiesMode, setYtCookiesMode] = React.useState(config?.yt_cookies_mode || "none");
@@ -1637,6 +1639,25 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
     }
   }
 
+  async function pickSpotifyReadyFolder() {
+    if (picking) return;
+    setPicking("ready");
+    try {
+      const res = await api("/api/pick-folder", {
+        method: "POST",
+        body: JSON.stringify({ prompt: "Choose Spotify-ready M4A conversion output folder" }),
+      });
+      if (res.path) {
+        setSpotifyReadyDir(res.path);
+        appendWatchedDir(res.path);
+      }
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setPicking(null);
+    }
+  }
+
   async function addWatchedFolder() {
     if (picking) return;
     setPicking("watched");
@@ -1705,11 +1726,13 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
         method: "POST",
         body: JSON.stringify({
           download_dir: downloadDir,
+          spotify_ready_dir: spotifyReadyDir.trim(),
           watched_dirs: watchedDirs,
           default_format: defaultFormat,
           organize_by_artist_album: organize,
           embed_artwork: embedArt,
           clean_titles: cleanTitles,
+          deduplicate_lossless_pairs: deduplicatePairs,
           yt_cookies_mode: ytCookiesMode,
           yt_cookies_browser: ytCookiesMode === "browser" ? ytCookiesBrowser : "",
           yt_cookies_file: ytCookiesMode === "file" ? ytCookiesFile.trim() : "",
@@ -1813,6 +1836,39 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
             { style: { display: "flex", gap: 8 } },
             h("input", { className: "lv-input", value: downloadDir, onChange: (e) => setDownloadDir(e.target.value) }),
             h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickPrimaryFolder }, picking === "download" ? "Opening…" : "Choose…")
+          )
+        ),
+        h(
+          "div",
+          { className: "lv-field", style: { marginBottom: 14 } },
+          h("label", null, "Spotify-Ready M4A Conversion Folder (Optional Override)"),
+          h(
+            "div",
+            { style: { display: "flex", gap: 8 } },
+            h("input", {
+              className: "lv-input",
+              placeholder: `Default: ${downloadDir || "<Download Folder>"}${osLabels?.pathSep || "/"}<Artist>${osLabels?.pathSep || "/"}<Album>`,
+              value: spotifyReadyDir,
+              onChange: (e) => setSpotifyReadyDir(e.target.value),
+            }),
+            h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickSpotifyReadyFolder }, picking === "ready" ? "Opening…" : "Choose…"),
+            spotifyReadyDir &&
+              h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: () => setSpotifyReadyDir("") }, "Default")
+          ),
+          h(
+            "div",
+            { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 4 } },
+            "Converted M4A/MP3 copies save here as <Artist>/<Album>/ so archival FLACs stay untouched."
+          ),
+          h(
+            "label",
+            { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 8, fontSize: 12.5, cursor: "pointer" } },
+            h("input", {
+              type: "checkbox",
+              checked: deduplicatePairs,
+              onChange: (e) => setDeduplicatePairs(e.target.checked),
+            }),
+            "Collapse matching FLAC + M4A pairs into one entry (syncs tag & cover edits to both files)"
           )
         ),
         h(

@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -1447,8 +1448,16 @@ def convert_audio_file(
     file_path: str | Path,
     target_format: str,
     keep_original: bool = True,
+    *,
+    output_dir: str | Path | None = None,
+    normalize_lufs: bool = False,
 ) -> Path:
-    """Convert an existing local audio file to m4a, mp3, wav, or flac preserving tags & artwork."""
+    """Convert an existing local audio file to m4a, mp3, wav, or flac preserving tags & artwork.
+
+    When `output_dir` is given, writes the converted file into that folder (leaving archival
+    originals untouched in their source folder). When `normalize_lufs` is True, applies
+    EBU R128 loudness normalization (`-14 LUFS`, `-1.5 dBTP` true peak) via ffmpeg `loudnorm`.
+    """
     src = Path(file_path)
     if not src.exists():
         raise FileNotFoundError(f"File not found: {src}")
@@ -1457,11 +1466,20 @@ def convert_audio_file(
     if fmt not in {"m4a", "mp3", "wav", "flac"}:
         raise ValueError(f"Unsupported target format: {target_format}")
 
-    dst = src.with_suffix(f".{fmt}")
-    if dst == src:
-        return src
-    if dst.exists():
-        dst = src.with_name(f"{src.stem} ({fmt.upper()}).{fmt}")
+    if output_dir is not None:
+        out_dir = Path(output_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst = out_dir / f"{src.stem}.{fmt}"
+        if dst.resolve() == src.resolve():
+            return src
+        tmp_dst = out_dir / f".{src.stem}.{uuid.uuid4().hex[:8]}.{fmt}"
+    else:
+        dst = src.with_suffix(f".{fmt}")
+        if dst == src:
+            return src
+        if dst.exists():
+            dst = src.with_name(f"{src.stem} ({fmt.upper()}).{fmt}")
+        tmp_dst = dst
 
     # Probe whether src has attached artwork or a Local Vault custom cover (for WAV/AIFF)
     info = probe_audio_file(src)
@@ -1478,6 +1496,9 @@ def convert_audio_file(
     else:
         cmd += ["-map", "0:a", "-vn"]
 
+    if normalize_lufs:
+        cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
+
     if fmt == "mp3":
         cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
     elif fmt == "m4a":
@@ -1487,11 +1508,14 @@ def convert_audio_file(
     elif fmt == "flac":
         cmd += ["-c:a", "flac", "-compression_level", "5"]
 
-    cmd += ["-map_metadata", "0", str(dst)]
+    cmd += ["-map_metadata", "0", str(tmp_dst)]
     proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
-    if proc.returncode != 0 or not dst.exists():
-        dst.unlink(missing_ok=True)
+    if proc.returncode != 0 or not tmp_dst.exists():
+        tmp_dst.unlink(missing_ok=True)
         raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
+
+    if tmp_dst != dst:
+        os.replace(tmp_dst, dst)
 
     if not keep_original:
         src.unlink(missing_ok=True)
@@ -2372,3 +2396,232 @@ class DownloadManager:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 with self._lock:
                     self._prune_finished_jobs_locked()
+
+
+class ConversionJob:
+    """Async batch audio conversion job (e.g. FLAC album -> Spotify-ready M4A/MP3)."""
+
+    def __init__(
+        self,
+        track_ids: list[str],
+        target_format: str = "m4a",
+        *,
+        keep_original: bool = True,
+        output_dir: str | None = None,
+        use_spotify_ready_dir: bool = True,
+        normalize_lufs: bool = False,
+        label: str = "",
+    ) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.track_ids = [str(tid) for tid in track_ids if tid]
+        self.target_format = (target_format or "m4a").lower().lstrip(".")
+        self.keep_original = bool(keep_original)
+        self.output_dir = output_dir
+        self.use_spotify_ready_dir = bool(use_spotify_ready_dir)
+        self.normalize_lufs = bool(normalize_lufs)
+        self.label = label or f"Convert {len(self.track_ids)} track(s) to {self.target_format.upper()}"
+        self.status = "queued"  # queued | converting | completed | error | cancelled
+        self.total = len(self.track_ids)
+        self.completed = 0
+        self.failed = 0
+        self.skipped = 0
+        self.progress = 0.0
+        self.current_title = ""
+        self.message = "Queued…"
+        self.results: list[dict[str, Any]] = []
+        self.errors: list[dict[str, Any]] = []
+        self.created_at = time.time()
+        self.completed_at: float | None = None
+        self._cancelled = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "target_format": self.target_format,
+            "keep_original": self.keep_original,
+            "output_dir": self.output_dir,
+            "normalize_lufs": self.normalize_lufs,
+            "status": self.status,
+            "total": self.total,
+            "completed": self.completed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "progress": round(self.progress, 1),
+            "current_title": self.current_title,
+            "message": self.message,
+            "results": self.results[-50:],
+            "errors": self.errors[-25:],
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+        }
+
+
+class ConversionManager:
+    """Thread-pooled asynchronous converter for albums and multi-track selections."""
+
+    MAX_HISTORY = 25
+
+    def __init__(
+        self,
+        convert_fn: Callable[..., dict[str, Any]],
+        get_track_fn: Callable[[str], dict[str, Any] | None],
+        max_workers: int = 1,
+    ) -> None:
+        self._convert_fn = convert_fn
+        self._get_track_fn = get_track_fn
+        self._lock = threading.Lock()
+        self._jobs: dict[str, ConversionJob] = {}
+        self._order: list[str] = []
+        self._pool = ThreadPoolExecutor(max_workers=max_workers)
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._jobs[jid].to_dict() for jid in reversed(self._order) if jid in self._jobs]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.to_dict() if job else None
+
+    def _prune_finished_locked(self) -> None:
+        finished = [
+            jid
+            for jid in self._order
+            if jid in self._jobs and self._jobs[jid].status in {"completed", "error", "cancelled"}
+        ]
+        if len(finished) <= self.MAX_HISTORY:
+            return
+        for jid in finished[: len(finished) - self.MAX_HISTORY]:
+            self._jobs.pop(jid, None)
+            if jid in self._order:
+                self._order.remove(jid)
+
+    def enqueue(
+        self,
+        track_ids: list[str],
+        target_format: str = "m4a",
+        *,
+        keep_original: bool = True,
+        output_dir: str | None = None,
+        use_spotify_ready_dir: bool = True,
+        normalize_lufs: bool = False,
+        label: str = "",
+    ) -> ConversionJob:
+        clean_ids = []
+        seen: set[str] = set()
+        for tid in track_ids or []:
+            s = str(tid or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_ids.append(s)
+        if not clean_ids:
+            raise ValueError("At least one track_id is required")
+        fmt = (target_format or "m4a").lower().lstrip(".")
+        if fmt not in {"m4a", "mp3", "wav", "flac"}:
+            raise ValueError(f"Unsupported target format: {target_format}")
+
+        job = ConversionJob(
+            clean_ids,
+            fmt,
+            keep_original=keep_original,
+            output_dir=output_dir,
+            use_spotify_ready_dir=use_spotify_ready_dir,
+            normalize_lufs=normalize_lufs,
+            label=label,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+            self._prune_finished_locked()
+        self._pool.submit(self._run_job, job)
+        return job
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            if job.status in {"queued", "converting"}:
+                job.status = "cancelled"
+                job.message = "Cancelled"
+                job.completed_at = time.time()
+            return True
+
+    def remove(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            self._jobs.pop(job_id, None)
+            if job_id in self._order:
+                self._order.remove(job_id)
+            return True
+
+    def _run_job(self, job: ConversionJob) -> None:
+        if job._cancelled:
+            return
+        job.status = "converting"
+        total = max(1, job.total)
+        try:
+            for idx, tid in enumerate(job.track_ids, start=1):
+                if job._cancelled:
+                    job.status = "cancelled"
+                    job.message = f"Cancelled after {job.completed}/{total}"
+                    job.completed_at = time.time()
+                    return
+                track = self._get_track_fn(tid)
+                title = (track or {}).get("title") or tid
+                job.current_title = title
+                job.message = f"Converting {idx}/{total}: {title}"
+                try:
+                    if track and (track.get("ext") or "").lower() == job.target_format:
+                        job.skipped += 1
+                    else:
+                        res = self._convert_fn(
+                            tid,
+                            job.target_format,
+                            keep_original=job.keep_original,
+                            output_dir=job.output_dir,
+                            use_spotify_ready_dir=job.use_spotify_ready_dir,
+                            normalize_lufs=job.normalize_lufs,
+                        )
+                        job.completed += 1
+                        job.results.append(
+                            {
+                                "source_id": tid,
+                                "id": res.get("id"),
+                                "path": res.get("path"),
+                                "title": res.get("title") or title,
+                            }
+                        )
+                except Exception as exc:
+                    job.failed += 1
+                    job.errors.append({"id": tid, "title": title, "error": str(exc)})
+                job.progress = (idx / total) * 100.0
+
+            if job._cancelled:
+                job.status = "cancelled"
+                job.completed_at = time.time()
+                return
+
+            if job.failed > 0 and job.completed == 0 and job.skipped == 0:
+                job.status = "error"
+                job.message = f"Failed to convert {job.failed} track(s)"
+            else:
+                job.status = "completed"
+                parts = []
+                if job.completed:
+                    parts.append(f"Converted {job.completed}")
+                if job.skipped:
+                    parts.append(f"{job.skipped} already {job.target_format.upper()}")
+                if job.failed:
+                    parts.append(f"{job.failed} failed")
+                job.message = " · ".join(parts) or "Done"
+            job.progress = 100.0
+            job.completed_at = time.time()
+        finally:
+            with self._lock:
+                self._prune_finished_locked()

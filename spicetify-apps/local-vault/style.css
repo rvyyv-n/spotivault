@@ -2307,6 +2307,101 @@ html[data-am-mode="light"] .lv-preview-dock audio {
   font-size: 14px;
 }
 
+/* Sync Doctor, Conversion Prompt & Progress Stack */
+.lv-sync-banner {
+  align-items: flex-start;
+  background: color-mix(in srgb, var(--lv-warn) 10%, var(--lv-surface));
+  border: 1px solid color-mix(in srgb, var(--lv-warn) 32%, var(--lv-hairline));
+  margin-bottom: 14px;
+}
+
+.lv-sync-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lv-sync-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lv-convert-banner {
+  background: color-mix(in srgb, var(--lv-accent) 9%, var(--lv-surface));
+  border: 1px solid color-mix(in srgb, var(--lv-accent) 26%, var(--lv-hairline));
+  margin-bottom: 14px;
+}
+
+.lv-convert-jobs-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.lv-convert-progress-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--lv-surface);
+  border: 1px solid var(--lv-hairline);
+}
+
+/* Smart Spotify Readiness Pills & Lossless Pair Tag */
+.lv-ready-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 0;
+  white-space: nowrap;
+  background: transparent;
+}
+
+.lv-ready-pill.ready {
+  color: var(--lv-success);
+  background: color-mix(in srgb, var(--lv-success) 13%, transparent);
+}
+
+.lv-ready-pill.warn {
+  color: var(--lv-warn);
+  background: color-mix(in srgb, var(--lv-warn) 14%, transparent);
+}
+
+.lv-ready-pill.muted {
+  color: var(--lv-subtext);
+  background: var(--lv-surface);
+}
+
+.lv-ready-pill.clickable {
+  cursor: pointer;
+  transition: transform 0.14s var(--lv-ease), filter 0.14s ease;
+}
+
+.lv-ready-pill.clickable:hover {
+  filter: brightness(1.12);
+  transform: translateY(-0.5px);
+}
+
+.lv-pair-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--lv-accent);
+  background: var(--lv-accent-soft);
+  vertical-align: middle;
+}
+
 @media (max-width: 1040px) {
   .lv-track-row {
     grid-template-columns: 32px minmax(160px, 2fr) 98px 98px 48px 36px;

@@ -16,11 +16,11 @@ Active backlog and handoff for standalone **SpotiVault**.
 ### Pass 1 — SpotiVault UI & QoL Improvements
 
 #### Bundle 1 — Playback & Conversion Friction (Do First)
-- [ ] **1-click Convert Album & Bulk Selection to M4A / MP3:** Convert an entire FLAC/lossless album from the album header/menu or multi-track selection asynchronously with live progress, plus an inline prompt banner on non-native/FLAC albums.
-- [ ] **Separate Spotify-ready M4A output folder:** Save converted M4A files into a dedicated Spotify-ready directory (default `<download_dir>/<Artist>/<Album>/`, with optional override in Settings) rather than next to archival FLACs, keeping lossless catalogs untouched.
-- [ ] **Smart FLAC + M4A pair deduplication:** When both a lossless archive folder and a Spotify-ready M4A folder are watched, collapse matching FLAC/M4A pairs into a single library entry (preferring Spotify-native playback while syncing tag/artwork edits to both files and surfacing lossless archive status).
-- [ ] **Spotify Local Files Sync Doctor:** Compare watched folders against Spotify's configured Local Files folders (parsed from Spotify `prefs`) and display a dismissible setup banner naming missing folders with a 1-click path copy when they diverge.
-- [ ] **Smart Spotify column when Cloud Import beta isn't rolled out:** When Spotify's `LibraryUserCustomization` rollout flags are off for the account, repurpose the column to show actual playback readiness (Ready in Spotify / Folder not in Spotify / Needs M4A conversion) instead of dead idle/hover Upload pills.
+- [x] **1-click Convert Album & Bulk Selection to M4A / MP3:** Convert an entire FLAC/lossless album from the album header/menu or multi-track selection asynchronously with live progress, plus an inline prompt banner on non-native/FLAC albums.
+- [x] **Separate Spotify-ready M4A output folder:** Save converted M4A files into a dedicated Spotify-ready directory (default `<download_dir>/<Artist>/<Album>/`, with optional override in Settings) rather than next to archival FLACs, keeping lossless catalogs untouched.
+- [x] **Smart FLAC + M4A pair deduplication:** When both a lossless archive folder and a Spotify-ready M4A folder are watched, collapse matching FLAC/M4A pairs into a single library entry (preferring Spotify-native playback while syncing tag/artwork edits to both files and surfacing lossless archive status).
+- [x] **Spotify Local Files Sync Doctor:** Compare watched folders against Spotify's configured Local Files folders (parsed from Spotify `prefs`) and display a dismissible setup banner naming missing folders with a 1-click path copy when they diverge.
+- [x] **Smart Spotify column when Cloud Import beta isn't rolled out:** When Spotify's `LibraryUserCustomization` rollout flags are off for the account, repurpose the column to show actual playback readiness (Ready in Spotify / Folder not in Spotify / Needs M4A conversion) instead of dead idle/hover Upload pills.
 
 #### Bundle 2 — Add Music Search & Liquid Glass Preview Player
 - [ ] **In-app search in Add Music:** When input isn't a URL, search YouTube, SoundCloud, and catalog metadata inline (displaying cover art, artist, duration, and single/album match) instead of failing with `not a valid URL`, plus a subtle clipboard-link chip when a supported music URL is copied.

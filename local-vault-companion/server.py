@@ -21,9 +21,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 # Ensure sibling modules import cleanly regardless of CWD
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import CONFIG_DIR, load_config, save_config
+from config import CONFIG_DIR, get_spotify_sync_status, load_config, save_config
 from library_index import LibraryIndex
 from media_engine import (
+    ConversionManager,
     DownloadManager,
     cleanup_stale_staging,
     delete_staging_batch,
@@ -174,6 +175,11 @@ DOWNLOADS = DownloadManager(
     ai_tagger=_ai_tag_download_job,
     max_workers=2,
 )
+CONVERSIONS = ConversionManager(
+    convert_fn=INDEX.convert_track,
+    get_track_fn=INDEX.get_track,
+    max_workers=1,
+)
 TOOL_VERSIONS = detect_tool_versions()
 PLAYBACK_LOGS: list[dict[str, Any]] = []
 _LOG_LOCK = threading.Lock()
@@ -281,6 +287,15 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
 
             if path == "/api/config":
                 self._send_json({"ok": True, "config": load_config()})
+                return
+
+            if path == "/api/spotify-sync":
+                cfg = load_config()
+                self._send_json({"ok": True, **get_spotify_sync_status(cfg)})
+                return
+
+            if path == "/api/convert/jobs":
+                self._send_json({"ok": True, "jobs": CONVERSIONS.list_jobs()})
                 return
 
             if path == "/api/storage":
@@ -856,11 +871,49 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if path == "/api/convert/batch":
+                cfg = load_config()
+                track_ids = body.get("track_ids") or []
+                target_fmt = body.get("format") or body.get("target_format") or "m4a"
+                keep_orig = bool(body.get("keep_original", True))
+                out_dir = body.get("output_dir") or None
+                use_ready = bool(body.get("use_spotify_ready_dir", True))
+                norm_lufs = bool(body.get("normalize_lufs", cfg.get("normalize_lufs", False)))
+                label = str(body.get("label") or "").strip()
+                job = CONVERSIONS.enqueue(
+                    track_ids,
+                    target_fmt,
+                    keep_original=keep_orig,
+                    output_dir=out_dir,
+                    use_spotify_ready_dir=use_ready,
+                    normalize_lufs=norm_lufs,
+                    label=label,
+                )
+                self._send_json({"ok": True, "job": job.to_dict()})
+                return
+
+            if path.startswith("/api/convert/jobs/") and path.endswith("/cancel"):
+                job_id = unquote(path[len("/api/convert/jobs/") : -len("/cancel")])
+                ok = CONVERSIONS.cancel(job_id)
+                self._send_json({"ok": ok})
+                return
+
             if path.startswith("/api/tracks/") and path.endswith("/convert"):
+                cfg = load_config()
                 track_id = unquote(path[len("/api/tracks/") : -len("/convert")])
                 target_fmt = body.get("format") or "m4a"
                 keep_orig = bool(body.get("keep_original", True))
-                res = INDEX.convert_track(track_id, target_fmt, keep_original=keep_orig)
+                out_dir = body.get("output_dir") or None
+                use_ready = bool(body.get("use_spotify_ready_dir", True))
+                norm_lufs = bool(body.get("normalize_lufs", cfg.get("normalize_lufs", False)))
+                res = INDEX.convert_track(
+                    track_id,
+                    target_fmt,
+                    keep_original=keep_orig,
+                    output_dir=out_dir,
+                    use_spotify_ready_dir=use_ready,
+                    normalize_lufs=norm_lufs,
+                )
                 self._send_json({"ok": True, "track": res})
                 return
 
@@ -902,6 +955,12 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/import/stage/"):
                 batch_id = unquote(path[len("/api/import/stage/"):]).strip()
                 ok = delete_staging_batch(batch_id)
+                self._send_json({"ok": ok})
+                return
+
+            if path.startswith("/api/convert/jobs/"):
+                job_id = unquote(path[len("/api/convert/jobs/"):])
+                ok = CONVERSIONS.remove(job_id)
                 self._send_json({"ok": ok})
                 return
 

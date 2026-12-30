@@ -882,6 +882,7 @@ function TrackContextMenu({
   onMarkSingle,
   onAiTag,
   onConvert,
+  onConvertBatch,
   onEdit,
   onReveal,
   onDelete,
@@ -1096,6 +1097,36 @@ function TrackContextMenu({
           h(Icon, { name: "convert", size: 14 }),
           "Create Spotify M4A Copy"
         ),
+      isMulti &&
+        onConvertBatch &&
+        tracks.some((tr) => tr.ext !== "m4a") &&
+        h(
+          "button",
+          {
+            className: "lv-menu-item",
+            onClick: () => {
+              onClose();
+              onConvertBatch(tracks, "m4a");
+            },
+          },
+          h(Icon, { name: "convert", size: 14 }),
+          `Convert ${tracks.length} to M4A`
+        ),
+      isMulti &&
+        onConvertBatch &&
+        tracks.some((tr) => tr.ext !== "mp3") &&
+        h(
+          "button",
+          {
+            className: "lv-menu-item",
+            onClick: () => {
+              onClose();
+              onConvertBatch(tracks, "mp3");
+            },
+          },
+          h(Icon, { name: "convert", size: 14 }),
+          `Convert ${tracks.length} to MP3`
+        ),
       !isMulti &&
         h(
           "button",
@@ -1226,6 +1257,8 @@ function getTrackRowComponent() {
     index,
     spReady,
     isImported,
+    cloudImportAvailable = true,
+    folderMissingInSpotify = false,
     uploadJob,
     isCurrent,
     isPlayingThis,
@@ -1238,6 +1271,7 @@ function getTrackRowComponent() {
     tracksListRef,
   }) {
     const isLossless = t.ext === "flac" || t.ext === "wav" || t.ext === "aiff" || t.ext === "aif";
+    const pairExt = t.has_lossless_pair && t.paired_lossless_ext ? String(t.paired_lossless_ext).toUpperCase() : "";
     return h(
       "div",
       {
@@ -1362,7 +1396,7 @@ function getTrackRowComponent() {
           : "Unknown Album"
       ),
 
-      // Column 4: Spotify Cloud Imported Library status / 1-click Upload
+      // Column 4: Spotify Cloud Imported Library status OR Smart Playback Readiness fallback
       h(
         "div",
         { className: "lv-col-spotify" },
@@ -1401,6 +1435,49 @@ function getTrackRowComponent() {
               h(Icon, { name: "cloudCheck", size: 12 }),
               "Imported"
             )
+          : cloudImportAvailable === false
+          ? spReady
+            ? h(
+                "span",
+                { className: "lv-ready-pill ready", title: "Ready in Spotify — plays natively & adds to playlists" },
+                h(Icon, { name: "check", size: 11 }),
+                "Ready"
+              )
+            : !t.spotify_compatible
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-ready-pill warn clickable",
+                  title: "Non-Spotify format — click to create a Spotify-ready M4A copy",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    actionsRef.current.convertTrack?.(t);
+                  },
+                },
+                h(Icon, { name: "convert", size: 11 }),
+                "Needs M4A"
+              )
+            : folderMissingInSpotify
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-ready-pill muted clickable",
+                  title: `Folder not added in Spotify Settings > Local Files (${t.folder}) — click to copy path`,
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    actionsRef.current.copyFolderPath?.(t.folder);
+                  },
+                },
+                h(Icon, { name: "folder", size: 11 }),
+                "Not in Spotify"
+              )
+            : h(
+                "span",
+                { className: "lv-ready-pill muted", title: "In a synced folder — waiting for Spotify to index this track" },
+                "Not indexed"
+              )
           : h(
               React.Fragment,
               null,
@@ -1427,7 +1504,9 @@ function getTrackRowComponent() {
         "div",
         {
           className: "lv-fmt-label",
-          title: isImported
+          title: t.has_lossless_pair
+            ? `Paired with lossless archive (${pairExt}${t.paired_lossless_bitrate ? ` · ${t.paired_lossless_bitrate}k` : ""}): ${t.paired_lossless_path || ""}\nTag & cover edits sync to both files.`
+            : isImported
             ? "Imported to Spotify cloud library"
             : spReady
             ? "Ready to play in Spotify & add to playlists"
@@ -1436,7 +1515,14 @@ function getTrackRowComponent() {
             : "Lossless / non-native format — convert to M4A to play in Spotify",
         },
         !spReady && h("span", { className: `lv-fmt-dot ${isLossless ? "lossless" : ""}` }),
-        `${t.ext.toUpperCase()}${t.bitrate ? ` · ${t.bitrate}k` : ""}`
+        t.has_lossless_pair
+          ? h(
+              React.Fragment,
+              null,
+              `${t.ext.toUpperCase()}`,
+              h("span", { className: "lv-pair-tag" }, `+${pairExt}`)
+            )
+          : `${t.ext.toUpperCase()}${t.bitrate ? ` · ${t.bitrate}k` : ""}`
       ),
 
       // Column 5: Duration

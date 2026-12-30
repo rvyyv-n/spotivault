@@ -21,6 +21,17 @@ function LocalVaultApp() {
     isPlaying: Boolean(Spicetify.Player?.isPlaying?.()),
   }));
   const [jobs, setJobs] = React.useState([]);
+  const [convertJobs, setConvertJobs] = React.useState([]);
+  const [spotifySync, setSpotifySync] = React.useState(null);
+  const [dismissedSyncKey, setDismissedSyncKey] = React.useState(() => {
+    try {
+      return sessionStorage.getItem("lv-dismissed-sync-key") || "";
+    } catch {
+      return "";
+    }
+  });
+  const prevConvertDoneRef = React.useRef(0);
+  const cloudImportAvailable = React.useMemo(() => getSpotifyCloudImportFlagState() !== false, []);
 
   const initialRoute = React.useMemo(
     () => parseLocalVaultRoute(Spicetify.Platform?.History?.location) || {
@@ -284,20 +295,26 @@ function LocalVaultApp() {
   // Parallel initial boot: config + downloads + library + Spotify index + optional health OS all fetched together
   const checkConnection = React.useCallback(async () => {
     try {
-      const [cRes, dRes, libRes, spItems, hRes] = await Promise.all([
+      const [cRes, dRes, libRes, spItems, hRes, syncRes, convRes] = await Promise.all([
         api("/api/config"),
         api("/api/downloads"),
         api("/api/library"),
         loadSpotifyLocalIndex(),
         api("/api/health").catch(() => null),
+        api("/api/spotify-sync").catch(() => null),
+        api("/api/convert/jobs").catch(() => ({ jobs: [] })),
       ]);
       const nextJobs = dRes.jobs || [];
+      const nextConvJobs = convRes?.jobs || [];
       prevDoneRef.current = nextJobs.filter((j) => j.status === "completed").length;
+      prevConvertDoneRef.current = nextConvJobs.filter((j) => j.status === "completed").length;
       if (typeof libRes.library_version === "number") lastLibVerRef.current = libRes.library_version;
       if (hRes?.platform) setHostOs(detectClientOs(hRes.platform));
       setOnline(true);
       setConfig(cRes.config);
       setJobs(nextJobs);
+      setConvertJobs(nextConvJobs);
+      if (syncRes) setSpotifySync(syncRes);
       setLibrary(libRes);
       writeCachedLibrary(libRes);
       setSpotifyItems(spItems);
@@ -377,6 +394,33 @@ function LocalVaultApp() {
     };
   }, [online, hasActiveDownloads, refreshLibrary]);
 
+
+  // Zero idle polling: ONLY poll /api/convert/jobs while a batch conversion job is actively running
+  const hasActiveConversions = convertJobs.some((j) => j.status === "queued" || j.status === "converting");
+  React.useEffect(() => {
+    if (!online || !hasActiveConversions) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const cRes = await api("/api/convert/jobs");
+        if (cancelled) return;
+        const nextJobs = cRes.jobs || [];
+        const nextDone = nextJobs.filter((j) => j.status === "completed").length;
+        setConvertJobs(nextJobs);
+        if (nextDone > prevConvertDoneRef.current) {
+          prevConvertDoneRef.current = nextDone;
+          refreshLibrary(false);
+        } else {
+          prevConvertDoneRef.current = nextDone;
+        }
+      } catch {}
+    }, 650);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [online, hasActiveConversions, refreshLibrary]);
 
   async function handlePlayTrack(track, contextTracks = [], opts = {}) {
     let activeIndex = spotifyIndex;
@@ -491,17 +535,68 @@ function LocalVaultApp() {
     }
   }
 
-  async function handleConvertToSpotify(track) {
+  async function handleConvertToSpotify(track, targetFormat = "m4a") {
     try {
-      notify(`Converting "${track.title}" to M4A…`);
+      const fmtLabel = targetFormat.toUpperCase();
+      notify(`Converting "${track.title}" to ${fmtLabel}…`);
       await api(`/api/tracks/${encodeURIComponent(track.id)}/convert`, {
         method: "POST",
-        body: JSON.stringify({ format: "m4a", keep_original: true }),
+        body: JSON.stringify({ format: targetFormat, keep_original: true, use_spotify_ready_dir: true }),
       });
-      notify(`Saved Spotify-ready M4A for "${track.title}"`);
+      notify(`Saved Spotify-ready ${fmtLabel} for "${track.title}"`);
       refreshLibrary(false);
     } catch (err) {
       notify(err.message, true);
+    }
+  }
+
+  async function handleConvertBatch(tracksList, targetFormat = "m4a", label = "") {
+    const list = (Array.isArray(tracksList) ? tracksList : []).filter(Boolean);
+    const fmt = String(targetFormat || "m4a").toLowerCase();
+    const toConvert = list.filter((t) => (t.ext || "").toLowerCase() !== fmt);
+    if (!toConvert.length) {
+      notify(`All selected tracks are already ${fmt.toUpperCase()}`);
+      return;
+    }
+    try {
+      const res = await api("/api/convert/batch", {
+        method: "POST",
+        body: JSON.stringify({
+          track_ids: toConvert.map((t) => t.id),
+          format: fmt,
+          keep_original: true,
+          use_spotify_ready_dir: true,
+          label: label || `Convert ${plural(toConvert.length, "track")} to ${fmt.toUpperCase()}`,
+        }),
+      });
+      if (res.job) {
+        setConvertJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      }
+      notify(`Started converting ${plural(toConvert.length, "track")} to ${fmt.toUpperCase()}`);
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
+  async function copyFolderPathToClipboard(folderPath) {
+    const clean = String(folderPath || "").trim();
+    if (!clean) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(clean);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = clean;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      notify(`Copied path: ${clean} — add it in Spotify Settings → Local Files`);
+    } catch {
+      notify(`Add this folder in Spotify Settings → Local Files: ${clean}`);
     }
   }
 
@@ -922,6 +1017,25 @@ function LocalVaultApp() {
     return m;
   }, [library.tracks]);
 
+  const missingSpotifyDirKeys = React.useMemo(() => {
+    const s = new Set();
+    for (const d of spotifySync?.missing_in_spotify || []) {
+      const k = normalizePathKey(d);
+      if (k) s.add(k);
+    }
+    return s;
+  }, [spotifySync]);
+
+  function isFolderMissingInSpotify(folderPath) {
+    if (!spotifySync?.prefs_found || missingSpotifyDirKeys.size === 0) return false;
+    const fk = normalizePathKey(folderPath);
+    if (!fk) return false;
+    for (const mk of missingSpotifyDirKeys) {
+      if (fk === mk || fk.startsWith(`${mk}/`)) return true;
+    }
+    return false;
+  }
+
   const rowActionsRef = React.useRef(null);
   rowActionsRef.current = {
     play: handlePlayTrack,
@@ -929,6 +1043,8 @@ function LocalVaultApp() {
     goArtist: navigateToArtist,
     goAlbum: navigateToAlbum,
     uploadSpotify: handleUploadToSpotify,
+    convertTrack: handleConvertToSpotify,
+    copyFolderPath: copyFolderPathToClipboard,
     openMenu: (t, isSelected, x, y, ctxTracks) => {
       const useMulti = isSelected && selectedTrackIds.length > 1;
       const menuTracks = useMulti
@@ -1148,6 +1264,8 @@ function LocalVaultApp() {
           index,
           spReady: Boolean(spItem),
           isImported: Boolean(spItem?.isImported),
+          cloudImportAvailable,
+          folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
           uploadJob: uploadJobByTrackId.get(t.id) || null,
           isCurrent,
           isPlayingThis: Boolean(isCurrent && nowPlaying.isPlaying),
@@ -1178,6 +1296,8 @@ function LocalVaultApp() {
             );
       }
       const albumTracks = album.track_ids.map((id) => tracksById.get(id)).filter(Boolean);
+      const nonNativeTracks = albumTracks.filter((tr) => !tr.spotify_compatible);
+      const nonNativeExts = Array.from(new Set(nonNativeTracks.map((tr) => String(tr.ext || "").toUpperCase()).filter(Boolean))).join("/");
       return h(
         "div",
         null,
@@ -1200,7 +1320,7 @@ function LocalVaultApp() {
             ),
             h(
               "div",
-              { style: { display: "flex", gap: 10, alignItems: "center" } },
+              { style: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" } },
               h(
                 "button",
                 {
@@ -1210,22 +1330,79 @@ function LocalVaultApp() {
                 },
                 h(Icon, { name: isCollectionPlaying(albumTracks, `album:${album.id}`) && nowPlaying.isPlaying ? "pause" : "play", size: 20 })
               ),
+              nonNativeTracks.length > 0 &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-glass-pill",
+                    onClick: () => handleConvertBatch(nonNativeTracks, "m4a", `Convert "${album.name}" to M4A`),
+                  },
+                  h(Icon, { name: "convert", size: 14 }),
+                  "Convert Album to M4A"
+                ),
+              h(OverflowMenu, {
+                align: "left",
+                triggerTitle: "Album options",
+                items: [
+                  { key: "queue", label: "Add Album to Queue", icon: "queue", onClick: () => handleQueueTracks(albumTracks) },
+                  { key: "playlist", label: "Add to Playlist / More…", icon: "playlistAdd", onClick: (e) => setContextMenu({ tracks: albumTracks, x: e?.clientX || 260, y: e?.clientY || 240, contextTracks: albumTracks }) },
+                  { key: "edit", label: "Edit Album Tags & Cover", icon: "edit", onClick: () => setEditingTracks({ mode: "batch", tracks: albumTracks }) },
+                  { key: "ai", label: "AI Clean Album", icon: "sparkles", onClick: () => setAiModalState({ tracks: albumTracks, mode: "selected" }) },
+                  { type: "sep" },
+                  {
+                    key: "convert-m4a",
+                    label: nonNativeTracks.length > 0 ? `Convert ${nonNativeTracks.length} Non-Spotify to M4A` : "Convert Album to M4A",
+                    icon: "convert",
+                    onClick: () => handleConvertBatch(nonNativeTracks.length > 0 ? nonNativeTracks : albumTracks, "m4a", `Convert "${album.name}" to M4A`),
+                  },
+                  {
+                    key: "convert-mp3",
+                    label: nonNativeTracks.length > 0 ? `Convert ${nonNativeTracks.length} Non-Spotify to MP3` : "Convert Album to MP3",
+                    icon: "convert",
+                    onClick: () => handleConvertBatch(nonNativeTracks.length > 0 ? nonNativeTracks : albumTracks, "mp3", `Convert "${album.name}" to MP3`),
+                  },
+                  { type: "sep" },
+                  { key: "trash", label: `Move Album to ${osLabels.trashNoun}`, icon: "trash", danger: true, onClick: () => handleDeleteTracks(albumTracks) },
+                ],
+              })
+            )
+          )
+        ),
+        nonNativeTracks.length > 0 &&
+          h(
+            "div",
+            { className: "lv-banner lv-convert-banner" },
+            h(
+              "div",
+              { style: { fontSize: 13 } },
+              h("strong", null, `${plural(nonNativeTracks.length, "track")} (${nonNativeExts || "Lossless"}) can't play natively in Spotify. `),
+              h("span", { style: { color: "var(--lv-subtext)" } }, "Create Spotify-ready copies in your M4A folder while keeping your lossless originals untouched.")
+            ),
+            h(
+              "div",
+              { style: { display: "flex", gap: 6, flexShrink: 0 } },
               h(
                 "button",
                 {
                   type: "button",
-                  className: "lv-glass-icon-btn",
-                  title: "Album options",
-                  onClick: (e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setContextMenu({ tracks: albumTracks, x: r.left, y: r.bottom + 6, contextTracks: albumTracks });
-                  },
+                  className: "lv-btn lv-btn-primary lv-btn-sm",
+                  onClick: () => handleConvertBatch(nonNativeTracks, "m4a", `Convert "${album.name}" to M4A`),
                 },
-                h(Icon, { name: "more", size: 16 })
+                h(Icon, { name: "convert", size: 13 }),
+                "Convert to M4A"
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-btn lv-btn-sm",
+                  onClick: () => handleConvertBatch(nonNativeTracks, "mp3", `Convert "${album.name}" to MP3`),
+                },
+                "MP3"
               )
             )
-          )
-        ),
+          ),
         renderTrackTable(albumTracks, { sortable: false })
       );
     }
@@ -1497,7 +1674,18 @@ function LocalVaultApp() {
               h(Icon, { name: "playlistAdd", size: 13 }),
               "Playlist / Actions…"
             ),
-            selectedObjects.some((tr) => !resolvedByTrackId.get(tr.id)?.isImported) &&
+            selectedObjects.some((tr) => tr.ext !== "m4a") &&
+              h(
+                "button",
+                {
+                  className: "lv-btn lv-btn-sm",
+                  onClick: () => handleConvertBatch(selectedObjects, "m4a", `Convert ${plural(selectedObjects.length, "track")} to M4A`),
+                },
+                h(Icon, { name: "convert", size: 13 }),
+                "Convert to M4A"
+              ),
+            cloudImportAvailable !== false &&
+              selectedObjects.some((tr) => !resolvedByTrackId.get(tr.id)?.isImported) &&
               h(
                 "button",
                 { className: "lv-btn lv-btn-sm", onClick: () => handleUploadToSpotify(selectedObjects) },
@@ -1691,6 +1879,124 @@ function LocalVaultApp() {
           h("code", { className: "lv-code" }, osLabels.offlineCmd)
         ),
         h("button", { className: "lv-btn lv-btn-primary lv-btn-sm", onClick: checkConnection }, "Retry")
+      ),
+
+    // Spotify Local Files Sync Doctor Banner (dismissible per missing-folders set)
+    (() => {
+      const missing = spotifySync?.prefs_found ? spotifySync.missing_in_spotify || [] : [];
+      const syncKey = missing.map((d) => normalizePathKey(d)).sort().join("|");
+      if (!online || !missing.length || dismissedSyncKey === syncKey) return null;
+      return h(
+        "div",
+        { className: "lv-banner lv-sync-banner" },
+        h(
+          "div",
+          { style: { flex: 1, minWidth: 220 } },
+          h(
+            "div",
+            { style: { fontWeight: 600, fontSize: 13, marginBottom: 4, display: "flex", alignItems: "center", gap: 6 } },
+            h(Icon, { name: "folder", size: 14 }),
+            `${plural(missing.length, "watched folder")} not added in Spotify Local Files`
+          ),
+          h(
+            "div",
+            { style: { fontSize: 12, color: "var(--lv-subtext)", marginBottom: 6 } },
+            "Open Spotify Settings → Your Library → Local Files → Add a source, then paste:"
+          ),
+          h(
+            "div",
+            { className: "lv-sync-paths" },
+            missing.map((dir) =>
+              h(
+                "div",
+                { key: dir, className: "lv-sync-path-row" },
+                h("code", { className: "lv-code lv-truncate", style: { flex: 1, minWidth: 0 } }, dir),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-btn lv-btn-sm",
+                    onClick: () => copyFolderPathToClipboard(dir),
+                  },
+                  "Copy Path"
+                )
+              )
+            )
+          )
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lv-btn lv-btn-icon",
+            title: "Dismiss until watched folders change",
+            onClick: () => {
+              setDismissedSyncKey(syncKey);
+              try {
+                sessionStorage.setItem("lv-dismissed-sync-key", syncKey);
+              } catch {}
+            },
+          },
+          h(Icon, { name: "close", size: 13 })
+        )
+      );
+    })(),
+
+    // Active / Recent Batch Conversion Progress Card
+    convertJobs.length > 0 &&
+      h(
+        "div",
+        { className: "lv-convert-jobs-stack" },
+        convertJobs.slice(0, 3).map((cj) => {
+          const isRunning = cj.status === "queued" || cj.status === "converting";
+          return h(
+            "div",
+            { key: cj.id, className: "lv-convert-progress-card" },
+            h(
+              "div",
+              { style: { flex: 1, minWidth: 0 } },
+              h(
+                "div",
+                { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 } },
+                h("span", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 13 } }, cj.label),
+                h("span", { style: { fontSize: 11.5, color: "var(--lv-subtext)", flexShrink: 0 } }, `${Math.round(cj.progress || 0)}%`)
+              ),
+              h("div", { className: "lv-truncate", style: { fontSize: 12, color: "var(--lv-subtext)", marginTop: 2 } }, cj.message),
+              h(
+                "div",
+                { className: "lv-progress-bar", style: { marginTop: 6 } },
+                h("div", { className: `lv-progress-fill ${cj.status === "completed" ? "done" : ""}`, style: { width: `${cj.progress || 0}%` } })
+              )
+            ),
+            isRunning
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-btn lv-btn-sm lv-btn-ghost lv-btn-danger",
+                    onClick: async () => {
+                      await api(`/api/convert/jobs/${encodeURIComponent(cj.id)}/cancel`, { method: "POST" }).catch(() => {});
+                      const cRes = await api("/api/convert/jobs").catch(() => ({ jobs: [] }));
+                      setConvertJobs(cRes.jobs || []);
+                    },
+                  },
+                  "Cancel"
+                )
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-btn lv-btn-icon",
+                    title: "Dismiss",
+                    onClick: async () => {
+                      await api(`/api/convert/jobs/${encodeURIComponent(cj.id)}`, { method: "DELETE" }).catch(() => {});
+                      setConvertJobs((prev) => prev.filter((x) => x.id !== cj.id));
+                    },
+                  },
+                  h(Icon, { name: "close", size: 13 })
+                )
+          );
+        })
       ),
 
     // Single Unified Spotify Action & View Row
@@ -2068,6 +2374,7 @@ function LocalVaultApp() {
       onMarkSingle: handleMarkAsSingle,
       onAiTag: (tracksList) => setAiModalState({ tracks: tracksList, mode: "selected" }),
       onConvert: handleConvertToSpotify,
+      onConvertBatch: handleConvertBatch,
       onEdit: (tracksList) => setEditingTracks({ mode: tracksList.length > 1 ? "batch" : "single", tracks: tracksList }),
       onReveal: handleReveal,
       onDelete: handleDeleteTracks,
@@ -2123,6 +2430,7 @@ function LocalVaultApp() {
         onSaved: (nextCfg) => {
           setConfig(nextCfg);
           refreshLibrary(false);
+          api("/api/spotify-sync").then(setSpotifySync).catch(() => {});
         },
       })
   );
