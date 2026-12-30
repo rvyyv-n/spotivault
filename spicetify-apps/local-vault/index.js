@@ -120,6 +120,8 @@ function LocalVaultApp() {
   const [hostOs, setHostOs] = React.useState(() => detectClientOs());
   const osLabels = React.useMemo(() => getOsLabels(hostOs), [hostOs]);
   const [previewTrack, setPreviewTrack] = React.useState(null);
+  const [previewPlaying, setPreviewPlaying] = React.useState(false);
+  const previewAudioRef = React.useRef(null);
   const previewContextRef = React.useRef([]);
   const [scanning, setScanning] = React.useState(false);
   const prevDoneRef = React.useRef(0);
@@ -473,6 +475,15 @@ function LocalVaultApp() {
           ? "Enable Local Files in Spotify Settings for native playback — playing local preview"
           : "Not indexed in Spotify Local Files yet — playing local preview"
       );
+    }
+    // Fallback: toggle Play/Pause if this exact track is already open in the Local Preview player
+    if (!opts.forceStart && previewTrack && previewTrack.id === track.id && previewAudioRef.current) {
+      if (previewAudioRef.current.paused) {
+        previewAudioRef.current.play?.().catch?.(() => {});
+      } else {
+        previewAudioRef.current.pause();
+      }
+      return;
     }
     previewContextRef.current = contextTracks?.length ? contextTracks : [track];
     setPreviewTrack(track);
@@ -1251,13 +1262,16 @@ function LocalVaultApp() {
       ),
       tracksList.map((t, index) => {
         const spItem = resolvedByTrackId.get(t.id) || null;
-        const isCurrent = Boolean(
+        const isPreviewCurrent = Boolean(previewTrack && previewTrack.id === t.id);
+        const isSpotifyCurrent = Boolean(
           spItem &&
             (nowPlaying.uri === spItem.uri ||
               (spItem.altSynced && nowPlaying.uri === spItem.altSynced.uri) ||
               (spItem.importedItem &&
                 (nowPlaying.uri === spItem.importedItem.uri || nowPlaying.uri === spItem.importedItem.episodeUri)))
         );
+        const isCurrent = isSpotifyCurrent || isPreviewCurrent;
+        const isPlayingThis = Boolean((isSpotifyCurrent && nowPlaying.isPlaying) || (isPreviewCurrent && previewPlaying));
         return h(TrackRow, {
           key: t.id,
           t,
@@ -1268,7 +1282,7 @@ function LocalVaultApp() {
           folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
           uploadJob: uploadJobByTrackId.get(t.id) || null,
           isCurrent,
-          isPlayingThis: Boolean(isCurrent && nowPlaying.isPlaying),
+          isPlayingThis,
           isSelected: selectedIdSet.has(t.id),
           menuOpen: contextMenuTrackIdSet.has(t.id),
           showCheck,
@@ -2308,6 +2322,7 @@ function LocalVaultApp() {
       { style: { display: tab === "download" ? undefined : "none" } },
       h(AddMusicView, {
         online,
+        isActive: tab === "download",
         config,
         library,
         jobs,
@@ -2323,41 +2338,33 @@ function LocalVaultApp() {
     tab === "tracks" && renderTracksTab(),
     tab === "folders" && renderFoldersTab(),
 
-    // Fallback Local Audio Preview Dock (only for unindexed / non-Spotify formats)
+    // Custom Liquid Glass Local Preview Mini-Player (replaces raw <audio controls>)
     previewTrack &&
-      h(
-        Portal,
-        null,
-        h(
-          "div",
-          { className: "lv-sheet lv-preview-dock" },
-          h(
-            "div",
-            { className: "lv-preview-top" },
-            h("div", { className: "lv-track-thumb", style: { flexShrink: 0 } }, h(SafeArt, { src: previewTrack.artwork_url ? `${API_BASE}${previewTrack.artwork_url}` : null, iconSize: 16 })),
-            h(
-              "div",
-              { style: { flex: 1, minWidth: 0 } },
-              h("div", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 13 } }, previewTrack.title),
-              h("div", { className: "lv-truncate", style: { fontSize: 11.5, color: "var(--lv-subtext)" } }, `${previewTrack.artist} · Local Preview`)
-            ),
-            h("button", { className: "lv-btn lv-btn-icon", onClick: () => setPreviewTrack(null) }, h(Icon, { name: "close", size: 13 }))
-          ),
-          h("audio", {
-            key: previewTrack.id,
-            controls: true,
-            autoPlay: true,
-            src: `${API_BASE}/api/stream/${encodeURIComponent(previewTrack.id)}?preview=1`,
-            onEnded: () => {
-              const list = previewContextRef.current || [];
-              const idx = list.findIndex((x) => x.id === previewTrack.id);
-              if (idx !== -1 && idx + 1 < list.length) {
-                setPreviewTrack(list[idx + 1]);
-              }
-            },
-          })
-        )
-      ),
+      (() => {
+        const list = previewContextRef.current || [];
+        const idx = list.findIndex((x) => x.id === previewTrack.id);
+        const canPrev = idx > 0;
+        const canNext = idx !== -1 && idx + 1 < list.length;
+        return h(PreviewMiniPlayer, {
+          track: previewTrack,
+          audioRef: previewAudioRef,
+          spotifyIsPlaying: nowPlaying.isPlaying,
+          canPrev,
+          canNext,
+          onPrev: () => {
+            if (canPrev) setPreviewTrack(list[idx - 1]);
+          },
+          onNext: () => {
+            if (canNext) setPreviewTrack(list[idx + 1]);
+          },
+          onPlayingChange: setPreviewPlaying,
+          onConvert: (tr) => handleConvertToSpotify(tr, "m4a"),
+          onClose: () => {
+            setPreviewPlaying(false);
+            setPreviewTrack(null);
+          },
+        });
+      })(),
 
     // Portaled Native-Style Context Menu
     h(TrackContextMenu, {

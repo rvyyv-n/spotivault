@@ -213,6 +213,20 @@ function testSpicetifyModularBundle() {
   assert.equal(typeof rootEl?.type, "function", "render() must return LocalVaultApp React element");
   assert.equal(rootEl.type.name, "LocalVaultApp");
 
+  // Verify Bundle 2 URL vs plain-text search helper in add-music.js
+  const addSrc = fs.readFileSync(path.join(appDir, "add-music.js"), "utf8");
+  const urlHelperEnd = addSrc.indexOf("function AddMusicView(");
+  assert.ok(urlHelperEnd > 0, "Could not locate looksLikeMusicUrl helper in add-music.js");
+  const urlMod = { exports: {} };
+  vm.runInNewContext(`${addSrc.slice(0, urlHelperEnd)}\nmodule.exports = { looksLikeMusicUrl, SUPPORTED_MUSIC_URL_RE };`, { module: urlMod });
+  const { looksLikeMusicUrl, SUPPORTED_MUSIC_URL_RE } = urlMod.exports;
+  assert.equal(looksLikeMusicUrl("https://www.youtube.com/watch?v=abc123"), true);
+  assert.equal(looksLikeMusicUrl("open.spotify.com/track/123"), true);
+  assert.equal(looksLikeMusicUrl("Frank Ocean Blonde"), false);
+  assert.equal(looksLikeMusicUrl("not a url at all"), false);
+  assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://music.apple.com/us/album/blonde/1146195596"), true);
+  assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://example.com/random"), false);
+
   console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
 }
 

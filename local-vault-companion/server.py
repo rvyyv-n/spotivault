@@ -34,6 +34,7 @@ from media_engine import (
     get_staged_artwork,
     probe_url,
     save_artist_portrait,
+    search_music_sources,
     stage_uploaded_audio,
 )
 from metadata_ai import (
@@ -316,6 +317,15 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
 
             if path == "/api/debug/playback":
                 self._send_json({"ok": True, "events": PLAYBACK_LOGS[-30:]})
+                return
+
+            if path == "/api/search":
+                q = (query.get("q", [""])[0] or "").strip()
+                sources = (query.get("sources", ["all"])[0] or "all").strip()
+                limit = min(20, max(1, int(query.get("limit", ["14"])[0] or 14)))
+                cfg = load_config()
+                res = search_music_sources(q, sources=sources, limit=limit, cfg=cfg)
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/artwork/search":
@@ -620,6 +630,17 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 finally:
                     _PICKER_LOCK.release()
                 self._send_json({"ok": True, "path": picked})
+                return
+
+            if path == "/api/search":
+                q = str(body.get("query") or body.get("q") or "").strip()
+                sources = str(body.get("sources") or "all").strip()
+                limit = min(20, max(1, int(body.get("limit") or 14)))
+                if not q:
+                    raise ValueError("Search query is required")
+                cfg = load_config()
+                res = search_music_sources(q, sources=sources, limit=limit, cfg=cfg)
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/probe":

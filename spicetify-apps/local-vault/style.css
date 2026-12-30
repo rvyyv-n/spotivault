@@ -2269,17 +2269,17 @@
   font-weight: 600;
 }
 
-/* Floating Preview Mini-Player (Fallback only for non-Spotify files) */
+/* Floating Preview Mini-Player (Custom Liquid Glass dock) */
 .lv-preview-dock {
   position: fixed;
   right: 22px;
   bottom: 102px;
   z-index: 950;
-  width: min(360px, calc(100vw - 44px));
-  padding: 12px 14px;
+  width: min(376px, calc(100vw - 44px));
+  padding: 12px 14px 11px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .lv-preview-top {
@@ -2288,15 +2288,187 @@
   gap: 10px;
 }
 
-.lv-preview-dock audio {
-  width: 100%;
-  height: 38px;
-  color-scheme: dark;
-  border-radius: 10px;
+.lv-preview-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
-html[data-am-mode="light"] .lv-preview-dock audio {
-  color-scheme: light;
+.lv-preview-time {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--lv-subtext);
+  min-width: 30px;
+  text-align: center;
+}
+
+.lv-preview-scrubber {
+  position: relative;
+  flex: 1;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.lv-preview-scrubber-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--lv-surface-active);
+  transition: height 0.16s var(--lv-ease);
+}
+
+.lv-preview-scrubber:hover .lv-preview-scrubber-track,
+.lv-preview-scrubber.scrubbing .lv-preview-scrubber-track {
+  height: 6px;
+}
+
+.lv-preview-scrubber-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: var(--lv-accent);
+}
+
+.lv-preview-scrubber-thumb {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--lv-text);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform 0.14s var(--lv-ease);
+}
+
+.lv-preview-scrubber:hover .lv-preview-scrubber-thumb,
+.lv-preview-scrubber.scrubbing .lv-preview-scrubber-thumb {
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.lv-preview-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lv-preview-transport {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lv-preview-play-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--lv-accent);
+  color: var(--lv-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s var(--lv-ease), background-color 0.14s ease;
+}
+
+.lv-preview-play-btn:hover {
+  background: var(--lv-accent-hover);
+  transform: scale(1.06);
+}
+
+.lv-preview-play-btn:active {
+  transform: scale(0.95);
+}
+
+.lv-preview-volume {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lv-preview-vol-slider {
+  width: 72px;
+  accent-color: var(--lv-accent);
+  cursor: pointer;
+}
+
+/* Add Music Clipboard Chip & Inline Search Results */
+.lv-clipboard-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 5px 8px 5px 11px;
+  border-radius: 999px;
+  background: var(--lv-surface);
+  border: 1px solid var(--lv-hairline);
+  font-size: 12px;
+  color: var(--lv-subtext);
+  max-width: 100%;
+}
+
+.lv-search-results-card {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--lv-surface);
+  border: 1px solid var(--lv-hairline);
+}
+
+.lv-search-results-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.lv-search-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.lv-search-result-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.lv-search-result-row:hover {
+  background: var(--lv-surface-hover);
+}
+
+.lv-result-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--lv-surface-active);
+  color: var(--lv-subtext);
+}
+
+.lv-result-kind-badge.album {
+  background: var(--lv-accent-soft);
+  color: var(--lv-accent);
 }
 
 /* Empty States */

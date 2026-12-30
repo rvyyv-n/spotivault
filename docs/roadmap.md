@@ -23,8 +23,8 @@ Active backlog and handoff for standalone **SpotiVault**.
 - [x] **Smart Spotify column when Cloud Import beta isn't rolled out:** When Spotify's `LibraryUserCustomization` rollout flags are off for the account, repurpose the column to show actual playback readiness (Ready in Spotify / Folder not in Spotify / Needs M4A conversion) instead of dead idle/hover Upload pills.
 
 #### Bundle 2 — Add Music Search & Liquid Glass Preview Player
-- [ ] **In-app search in Add Music:** When input isn't a URL, search YouTube, SoundCloud, and catalog metadata inline (displaying cover art, artist, duration, and single/album match) instead of failing with `not a valid URL`, plus a subtle clipboard-link chip when a supported music URL is copied.
-- [ ] **Custom Liquid Glass Local Preview mini-player:** Replace the raw Chromium `<audio controls>` widget with a custom floating mini-player (Play/Pause, Prev/Next across the preview queue, hover-swelling scrubber, volume control, mutual auto-pause with Spotify's main player, active equalizer highlight on the previewing track row, and 1-click Convert to M4A when previewing FLACs).
+- [x] **In-app search in Add Music:** When input isn't a URL, search YouTube, SoundCloud, and catalog metadata inline (displaying cover art, artist, duration, and single/album match) instead of failing with `not a valid URL`, plus a subtle clipboard-link chip when a supported music URL is copied.
+- [x] **Custom Liquid Glass Local Preview mini-player:** Replace the raw Chromium `<audio controls>` widget with a custom floating mini-player (Play/Pause, Prev/Next across the preview queue, hover-swelling scrubber, volume control, mutual auto-pause with Spotify's main player, active equalizer highlight on the previewing track row, and 1-click Convert to M4A when previewing FLACs).
 
 #### Bundle 3 — Visual & Layout Polish
 - [ ] **Tabbed Settings modal with sticky footer:** Fixed header + sticky Save/Cancel footer with segmented tabs (**Folders**, **Downloads & Cookies**, **AI & Tagging**, **Storage**) and auto-hidden scrollbars.

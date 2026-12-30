@@ -1,7 +1,18 @@
 /* SpotiVault — Add Music View (URL Inspection, Streaming Links, Drag-and-Drop Import Staging & Download Queue) */
 
+const SUPPORTED_MUSIC_URL_RE =
+  /^https?:\/\/(?:[\w-]+\.)?(?:youtube\.com|youtu\.be|music\.youtube\.com|soundcloud\.com|bandcamp\.com|qobuz\.com|tidal\.com|music\.apple\.com|deezer\.com|open\.spotify\.com|music\.amazon\.|song\.link|album\.link|odesli\.co)\//i;
+
+function looksLikeMusicUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  if (/^https?:\/\//i.test(s)) return true;
+  return /^(?:www\.|open\.|music\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|bandcamp\.com|qobuz\.com|tidal\.com|apple\.com|deezer\.com|spotify\.com|song\.link)\//i.test(s);
+}
+
 function AddMusicView({
   online,
+  isActive = true,
   config,
   library,
   jobs,
@@ -14,8 +25,13 @@ function AddMusicView({
   const React = getReact();
   const h = React.createElement;
 
-  // Drop & Probe state
+  // Drop, Search & Probe state
   const [urlInput, setUrlInput] = React.useState("");
+  const [searching, setSearching] = React.useState(false);
+  const [searchResults, setSearchResults] = React.useState(null); // { query, results, counts }
+  const [searchSource, setSearchSource] = React.useState("all");
+  const [clipboardUrl, setClipboardUrl] = React.useState("");
+  const dismissedClipRef = React.useRef("");
   const [isDragOver, setIsDragOver] = React.useState(false);
   const [dragKind, setDragKind] = React.useState(null); // null | "file" | "url"
   const dropDepthRef = React.useRef(0);
@@ -88,6 +104,32 @@ function AddMusicView({
       handleProbe(pendingUrl);
     }
   }, [online, pendingUrl]);
+
+  // Subtle clipboard-link detector when Add Music is active (silent if clipboard access is blocked)
+  React.useEffect(() => {
+    if (!online || !isActive) return;
+    let disposed = false;
+    const checkClipboard = async () => {
+      try {
+        if (!navigator.clipboard?.readText) return;
+        const txt = (await navigator.clipboard.readText())?.trim() || "";
+        if (disposed || !txt) return;
+        if (SUPPORTED_MUSIC_URL_RE.test(txt) && txt !== dismissedClipRef.current) {
+          setClipboardUrl(txt);
+        } else if (!SUPPORTED_MUSIC_URL_RE.test(txt)) {
+          setClipboardUrl("");
+        }
+      } catch {
+        // Clipboard permission denied or unsupported in this CEF session — stay silent
+      }
+    };
+    checkClipboard();
+    window.addEventListener("focus", checkClipboard);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", checkClipboard);
+    };
+  }, [online, isActive]);
 
   const artistOptionsForProbe = React.useMemo(
     () =>
@@ -266,10 +308,49 @@ function AddMusicView({
     }));
   }
 
+  async function handleSearch(rawQuery) {
+    const q = (rawQuery ?? urlInput).trim();
+    if (!q) return;
+    cancelLocalImport();
+    setProbeResult(null);
+    setSearching(true);
+    setSearchSource("all");
+    try {
+      const res = await api("/api/search", {
+        method: "POST",
+        body: JSON.stringify({ query: q, sources: "all", limit: 14 }),
+      });
+      setSearchResults({
+        query: q,
+        results: res.results || [],
+        counts: res.counts || {},
+      });
+      if (!res.results?.length) {
+        notify(`No results found for "${q}"`);
+      }
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  async function handleInputSubmit(rawVal) {
+    const val = (rawVal ?? urlInput).trim();
+    if (!val) return;
+    if (looksLikeMusicUrl(val)) {
+      const normalized = /^https?:\/\//i.test(val) ? val : `https://${val}`;
+      await handleProbe(normalized);
+    } else {
+      await handleSearch(val);
+    }
+  }
+
   async function handleProbe(rawUrl) {
     const target = (rawUrl ?? urlInput).trim();
     if (!target) return;
     cancelLocalImport();
+    setSearchResults(null);
     probeReqIdRef.current += 1;
     probeDirtyRef.current = new Set();
     setProbeAi(EMPTY_PROBE_AI);
@@ -1416,24 +1497,72 @@ function AddMusicView({
         h(
           "p",
           { className: "lv-drop-sub" },
-          "Paste a link or drop audio files and folders — tags and cover art are automatically cleaned with AI."
+          "Search by song, artist, or album, paste any music link, or drop audio files — tags and cover art clean automatically."
         ),
         h(
           "div",
           { className: "lv-url-bar" },
           h("input", {
             className: "lv-input",
-            placeholder: "Paste YouTube, Qobuz, Tidal, Apple Music, Deezer, SoundCloud, or Bandcamp URL…",
+            placeholder: "Search tracks/albums or paste YouTube, Qobuz, Tidal, Apple Music, Deezer, SoundCloud URL…",
             value: urlInput,
             onChange: (e) => setUrlInput(e.target.value),
-            onKeyDown: (e) => e.key === "Enter" && handleProbe(),
+            onKeyDown: (e) => e.key === "Enter" && handleInputSubmit(),
           }),
           h(
             "button",
-            { className: "lv-btn lv-btn-primary", disabled: !online || probing || !urlInput.trim(), onClick: () => handleProbe() },
-            probing ? "Inspecting…" : "Inspect"
+            {
+              className: "lv-btn lv-btn-primary",
+              disabled: !online || probing || searching || !urlInput.trim(),
+              onClick: () => handleInputSubmit(),
+            },
+            probing
+              ? "Inspecting…"
+              : searching
+              ? "Searching…"
+              : looksLikeMusicUrl(urlInput)
+              ? "Inspect"
+              : "Search"
           )
         ),
+        clipboardUrl &&
+          clipboardUrl !== urlInput.trim() &&
+          h(
+            "div",
+            { className: "lv-clipboard-chip" },
+            h(Icon, { name: "link", size: 12 }),
+            h("span", { className: "lv-truncate", style: { maxWidth: 360 } }, `Clipboard: ${clipboardUrl.replace(/^https?:\/\/(?:www\.)?/i, "")}`),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lv-btn lv-btn-sm lv-btn-primary",
+                style: { height: 24, padding: "0 10px", fontSize: 11.5 },
+                onClick: () => {
+                  const u = clipboardUrl;
+                  dismissedClipRef.current = u;
+                  setClipboardUrl("");
+                  setUrlInput(u);
+                  handleProbe(u);
+                },
+              },
+              "Inspect"
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lv-btn lv-btn-icon",
+                style: { width: 22, height: 22 },
+                title: "Dismiss",
+                onClick: () => {
+                  dismissedClipRef.current = clipboardUrl;
+                  setClipboardUrl("");
+                },
+              },
+              h(Icon, { name: "close", size: 11 })
+            )
+          ),
         h(
           "div",
           { className: "lv-drop-footer" },
@@ -1455,6 +1584,116 @@ function AddMusicView({
           )
         )
       ),
+
+      // Inline Search Results (Catalog, YouTube, SoundCloud)
+      searchResults &&
+        !probeResult &&
+        h(
+          "div",
+          { className: "lv-search-results-card" },
+          h(
+            "div",
+            { className: "lv-search-results-head" },
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
+              h("span", { style: { fontWeight: 600, fontSize: 13.5 } }, `Results for "${searchResults.query}"`),
+              h(
+                "div",
+                { className: "lv-chip-nav" },
+                [
+                  { id: "all", label: `All (${searchResults.results.length})` },
+                  { id: "catalog", label: `Catalog (${searchResults.counts?.catalog || 0})` },
+                  { id: "youtube", label: `YouTube (${searchResults.counts?.youtube || 0})` },
+                  { id: "soundcloud", label: `SoundCloud (${searchResults.counts?.soundcloud || 0})` },
+                ].map((tabItem) =>
+                  h(
+                    "button",
+                    {
+                      key: tabItem.id,
+                      type: "button",
+                      className: `lv-chip ${searchSource === tabItem.id ? "selected" : ""}`,
+                      onClick: () => setSearchSource(tabItem.id),
+                    },
+                    tabItem.label
+                  )
+                )
+              )
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lv-btn lv-btn-icon",
+                title: "Close results",
+                onClick: () => setSearchResults(null),
+              },
+              h(Icon, { name: "close", size: 13 })
+            )
+          ),
+          (() => {
+            const visibleResults =
+              searchSource === "all"
+                ? searchResults.results
+                : searchResults.results.filter((r) => r.source === searchSource);
+            if (!visibleResults.length) {
+              return h("div", { style: { padding: "20px 12px", textAlign: "center", fontSize: 13, color: "var(--lv-subtext)" } }, "No results in this source.");
+            }
+            return h(
+              "div",
+              { className: "lv-search-results-list" },
+              visibleResults.map((item) =>
+                h(
+                  "div",
+                  {
+                    key: item.id,
+                    className: "lv-search-result-row",
+                    onClick: () => {
+                      setUrlInput(item.url);
+                      handleProbe(item.url);
+                    },
+                  },
+                  h(
+                    "div",
+                    { className: "lv-track-thumb", style: { width: 44, height: 44, flexShrink: 0 } },
+                    h(SafeArt, { src: item.thumbnail, iconName: item.kind === "album" ? "album" : "music", iconSize: 18 })
+                  ),
+                  h(
+                    "div",
+                    { style: { flex: 1, minWidth: 0 } },
+                    h(
+                      "div",
+                      { style: { display: "flex", alignItems: "center", gap: 6, minWidth: 0 } },
+                      h("span", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 13.5 } }, item.title),
+                      h("span", { className: `lv-result-kind-badge ${item.kind}` }, item.kind === "album" ? `Album${item.track_count ? ` · ${item.track_count}` : ""}` : "Single")
+                    ),
+                    h(
+                      "div",
+                      { className: "lv-truncate", style: { fontSize: 12, color: "var(--lv-subtext)", marginTop: 2 } },
+                      `${item.artist}${item.album && item.kind !== "album" ? ` · ${item.album}` : ""}${item.year ? ` · ${item.year}` : ""} · ${item.source_label}`
+                    )
+                  ),
+                  item.duration > 0 &&
+                    h("span", { style: { fontSize: 12, color: "var(--lv-subtext)", fontVariantNumeric: "tabular-nums" } }, formatDuration(item.duration)),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lv-btn lv-btn-sm lv-btn-soft",
+                      disabled: probing,
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        setUrlInput(item.url);
+                        handleProbe(item.url);
+                      },
+                    },
+                    "Inspect"
+                  )
+                )
+              )
+            );
+          })()
+        ),
 
       renderImportCard(),
 

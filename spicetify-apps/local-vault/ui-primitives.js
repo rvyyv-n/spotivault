@@ -130,6 +130,57 @@ function Icon({ name, size = 15 }) {
       h("path", { key: 1, d: "M16 16h2a4 4 0 0 0 .5-7.97A6 6 0 0 0 7 9.5a4.5 4.5 0 0 0 .5 8.97" }),
       h("path", { key: 2, d: "M12 19v-7m0 0-2.5 2.5M12 12l2.5 2.5" }),
     ],
+    prev: [
+      h("polygon", { key: 1, points: "19,20 9,12 19,4", fill: "currentColor", stroke: "none" }),
+      h("line", { key: 2, x1: "5", y1: "5", x2: "5", y2: "19" }),
+    ],
+    next: [
+      h("polygon", { key: 1, points: "5,4 15,12 5,20", fill: "currentColor", stroke: "none" }),
+      h("line", { key: 2, x1: "19", y1: "5", x2: "19", y2: "19" }),
+    ],
+    volume: [
+      h("polygon", { key: 1, points: "11,5 6,9 2,9 2,15 6,15 11,19", fill: "currentColor", stroke: "none" }),
+      h("path", { key: 2, d: "M15.5 8.5a5 5 0 0 1 0 7" }),
+      h("path", { key: 3, d: "M18.5 5.5a9 9 0 0 1 0 13" }),
+    ],
+    volumeMute: [
+      h("polygon", { key: 1, points: "11,5 6,9 2,9 2,15 6,15 11,19", fill: "currentColor", stroke: "none" }),
+      h("path", { key: 2, d: "m22 9-6 6M16 9l6 6" }),
+    ],
+    shuffle: [
+      h("path", { key: 1, d: "M16 3h5v5" }),
+      h("path", { key: 2, d: "M4 20 21 3" }),
+      h("path", { key: 3, d: "M21 16v5h-5" }),
+      h("path", { key: 4, d: "M15 15l6 6" }),
+      h("path", { key: 5, d: "M4 4l5 5" }),
+    ],
+    link: [
+      h("path", { key: 1, d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }),
+      h("path", { key: 2, d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }),
+    ],
+    qr: [
+      h("rect", { key: 1, x: "3", y: "3", width: "7", height: "7", rx: "1" }),
+      h("rect", { key: 2, x: "14", y: "3", width: "7", height: "7", rx: "1" }),
+      h("rect", { key: 3, x: "3", y: "14", width: "7", height: "7", rx: "1" }),
+      h("path", { key: 4, d: "M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" }),
+    ],
+    lyrics: [
+      h("path", { key: 1, d: "M4 6h16M4 11h12M4 16h9" }),
+      h("circle", { key: 2, cx: "18", cy: "17", r: "2.5" }),
+      h("path", { key: 3, d: "M20.5 17v-5.5" }),
+    ],
+    info: [
+      h("circle", { key: 1, cx: "12", cy: "12", r: "9" }),
+      h("path", { key: 2, d: "M12 16v-4M12 8h.01" }),
+    ],
+    grip: [
+      h("circle", { key: 1, cx: "9", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      h("circle", { key: 2, cx: "15", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      h("circle", { key: 3, cx: "9", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      h("circle", { key: 4, cx: "15", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      h("circle", { key: 5, cx: "9", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
+      h("circle", { key: 6, cx: "15", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
+    ],
   };
 
   return h(
@@ -1551,4 +1602,284 @@ function getTrackRowComponent() {
   }
   _MemoTrackRow = typeof React.memo === "function" ? React.memo(TrackRowImpl) : TrackRowImpl;
   return _MemoTrackRow;
+}
+
+// ---------------------------------------------------------------------------
+// Custom Liquid Glass Local Preview Mini-Player (replaces raw <audio controls>)
+// ---------------------------------------------------------------------------
+function PreviewMiniPlayer({
+  track,
+  audioRef,
+  spotifyIsPlaying,
+  canPrev,
+  canNext,
+  onPrev,
+  onNext,
+  onPlayingChange,
+  onConvert,
+  onClose,
+}) {
+  const React = getReact();
+  const h = React.createElement;
+  const [playing, setPlaying] = React.useState(false);
+  const [currentTime, setCurrentTime] = React.useState(0);
+  const [duration, setDuration] = React.useState(() => Number(track?.duration) || 0);
+  const [volume, setVolume] = React.useState(() => {
+    try {
+      const saved = parseFloat(sessionStorage.getItem("lv-preview-vol") || "0.85");
+      return Number.isFinite(saved) ? Math.min(1, Math.max(0, saved)) : 0.85;
+    } catch {
+      return 0.85;
+    }
+  });
+  const [muted, setMuted] = React.useState(false);
+  const [scrubbing, setScrubbing] = React.useState(false);
+  const scrubRef = React.useRef(null);
+  const prevVolRef = React.useRef(volume || 0.85);
+
+  const pauseSpotifyMainPlayer = React.useCallback(() => {
+    try {
+      const state = Spicetify.Platform?.PlayerAPI?.getState?.();
+      if (state && !state.isPaused) {
+        if (typeof Spicetify.Platform?.PlayerAPI?.pause === "function") {
+          Spicetify.Platform.PlayerAPI.pause();
+        } else if (typeof Spicetify.Player?.pause === "function") {
+          Spicetify.Player.pause();
+        }
+      }
+    } catch {}
+  }, []);
+
+  // Mutual auto-pause: when Spotify's main player starts playing, pause local preview
+  React.useEffect(() => {
+    if (spotifyIsPlaying && audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+  }, [spotifyIsPlaying, audioRef]);
+
+  // Reset timeline & apply saved volume when switching preview track
+  React.useEffect(() => {
+    setCurrentTime(0);
+    setDuration(Number(track?.duration) || 0);
+    const el = audioRef.current;
+    if (el) {
+      el.volume = muted ? 0 : volume;
+      const playPromise = el.play?.();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {});
+      }
+    }
+  }, [track?.id]);
+
+  React.useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.volume = muted ? 0 : volume;
+    }
+    try {
+      sessionStorage.setItem("lv-preview-vol", String(volume));
+    } catch {}
+  }, [volume, muted, audioRef]);
+
+  React.useEffect(() => {
+    onPlayingChange?.(playing);
+    return () => onPlayingChange?.(false);
+  }, [playing, onPlayingChange]);
+
+  function togglePlay() {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      pauseSpotifyMainPlayer();
+      el.play?.().catch?.(() => {});
+    } else {
+      el.pause();
+    }
+  }
+
+  function seekToClientX(clientX) {
+    const bar = scrubRef.current;
+    const el = audioRef.current;
+    if (!bar || !el) return;
+    const rect = bar.getBoundingClientRect();
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
+    if (!rect.width || !total) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const nextTime = ratio * total;
+    el.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  }
+
+  function handleScrubPointerDown(e) {
+    e.preventDefault();
+    setScrubbing(true);
+    seekToClientX(e.clientX);
+    const onMove = (ev) => seekToClientX(ev.clientX);
+    const onUp = (ev) => {
+      seekToClientX(ev.clientX);
+      setScrubbing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  if (!track) return null;
+  const effectiveDuration = duration > 0 ? duration : Number(track.duration) || 0;
+  const pct = effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+
+  return h(
+    Portal,
+    null,
+    h(
+      "div",
+      { className: "lv-sheet lv-preview-dock lv-preview-mini" },
+      h("audio", {
+        ref: audioRef,
+        key: track.id,
+        preload: "auto",
+        src: `${API_BASE}/api/stream/${encodeURIComponent(track.id)}?preview=1`,
+        onPlay: () => {
+          pauseSpotifyMainPlayer();
+          setPlaying(true);
+        },
+        onPause: () => setPlaying(false),
+        onLoadedMetadata: (e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        },
+        onTimeUpdate: (e) => {
+          if (!scrubbing) setCurrentTime(e.currentTarget.currentTime || 0);
+        },
+        onEnded: () => {
+          setPlaying(false);
+          if (canNext) onNext?.();
+        },
+      }),
+      h(
+        "div",
+        { className: "lv-preview-top" },
+        h(
+          "div",
+          { className: "lv-track-thumb", style: { flexShrink: 0 } },
+          h(SafeArt, { src: track.artwork_url ? `${API_BASE}${track.artwork_url}` : null, iconSize: 16 })
+        ),
+        h(
+          "div",
+          { style: { flex: 1, minWidth: 0 } },
+          h("div", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 13 } }, track.title),
+          h(
+            "div",
+            { className: "lv-truncate", style: { fontSize: 11.5, color: "var(--lv-subtext)" } },
+            `${track.artist} · ${String(track.ext || "").toUpperCase()} Preview`
+          )
+        ),
+        !track.spotify_compatible &&
+          onConvert &&
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-sm lv-btn-soft",
+              style: { height: 26, padding: "0 9px", fontSize: 11.5 },
+              title: "Create Spotify-ready M4A copy (keeps original lossless file)",
+              onClick: () => onConvert(track),
+            },
+            h(Icon, { name: "convert", size: 12 }),
+            "M4A"
+          ),
+        h(
+          "button",
+          { type: "button", className: "lv-btn lv-btn-icon", title: "Close preview", onClick: onClose },
+          h(Icon, { name: "close", size: 13 })
+        )
+      ),
+      // Hover-swelling scrubber
+      h(
+        "div",
+        { className: "lv-preview-scrub-row" },
+        h("span", { className: "lv-preview-time" }, formatDuration(currentTime)),
+        h(
+          "div",
+          {
+            ref: scrubRef,
+            className: `lv-preview-scrubber ${scrubbing ? "scrubbing" : ""}`,
+            onPointerDown: handleScrubPointerDown,
+          },
+          h(
+            "div",
+            { className: "lv-preview-scrubber-track" },
+            h("div", { className: "lv-preview-scrubber-fill", style: { width: `${pct}%` } }),
+            h("div", { className: "lv-preview-scrubber-thumb", style: { left: `${pct}%` } })
+          )
+        ),
+        h("span", { className: "lv-preview-time" }, formatDuration(effectiveDuration))
+      ),
+      // Transport & volume bar
+      h(
+        "div",
+        { className: "lv-preview-controls" },
+        h(
+          "div",
+          { className: "lv-preview-transport" },
+          h(
+            "button",
+            { type: "button", className: "lv-btn lv-btn-icon", disabled: !canPrev, title: "Previous track", onClick: onPrev },
+            h(Icon, { name: "prev", size: 14 })
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-preview-play-btn",
+              title: playing ? "Pause" : "Play",
+              onClick: togglePlay,
+            },
+            h(Icon, { name: playing ? "pause" : "play", size: 15 })
+          ),
+          h(
+            "button",
+            { type: "button", className: "lv-btn lv-btn-icon", disabled: !canNext, title: "Next track", onClick: onNext },
+            h(Icon, { name: "next", size: 14 })
+          )
+        ),
+        h(
+          "div",
+          { className: "lv-preview-volume" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-icon",
+              style: { width: 26, height: 26 },
+              title: muted || volume === 0 ? "Unmute" : "Mute",
+              onClick: () => {
+                if (muted || volume === 0) {
+                  setMuted(false);
+                  if (volume === 0) setVolume(prevVolRef.current || 0.85);
+                } else {
+                  prevVolRef.current = volume;
+                  setMuted(true);
+                }
+              },
+            },
+            h(Icon, { name: muted || volume === 0 ? "volumeMute" : "volume", size: 13 })
+          ),
+          h("input", {
+            type: "range",
+            className: "lv-preview-vol-slider",
+            min: 0,
+            max: 1,
+            step: 0.02,
+            value: muted ? 0 : volume,
+            onChange: (e) => {
+              const v = parseFloat(e.target.value);
+              setMuted(v === 0);
+              setVolume(v);
+            },
+          })
+        )
+      )
+    )
+  );
 }

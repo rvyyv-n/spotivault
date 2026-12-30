@@ -458,6 +458,173 @@ def _yt_dlp_search_entries(search_spec: str, cookie_args: list[str] | None = Non
     return [e for e in (data.get("entries") or []) if isinstance(e, dict)]
 
 
+def _search_catalog_itunes(query: str, limit: int = 6) -> list[dict[str, Any]]:
+    """Search Apple Music / iTunes catalog for official tracks & albums (stdlib HTTP, no API key)."""
+    out: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for entity, kind, lim in (("album", "album", max(2, limit // 2)), ("song", "track", limit)):
+        url = (
+            "https://itunes.apple.com/search?"
+            + urllib.parse.urlencode({"term": query, "media": "music", "entity": entity, "limit": str(lim)})
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SpotiVault/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        for item in data.get("results") or []:
+            if kind == "album":
+                target_url = str(item.get("collectionViewUrl") or "").strip()
+                title = str(item.get("collectionName") or "").strip()
+                album_name = title
+                dur = 0.0
+                track_count = int(item.get("trackCount") or 0)
+            else:
+                target_url = str(item.get("trackViewUrl") or "").strip()
+                title = str(item.get("trackName") or "").strip()
+                album_name = str(item.get("collectionName") or "").strip()
+                dur = round(float(item.get("trackTimeMillis") or 0) / 1000.0, 1)
+                track_count = 1
+            if not target_url or not title or target_url in seen_urls:
+                continue
+            seen_urls.add(target_url)
+            art = str(item.get("artworkUrl100") or item.get("artworkUrl60") or "").strip()
+            if art:
+                art = re.sub(r"\d+x\d+(?:bb)?", "300x300bb", art)
+            rel_date = str(item.get("releaseDate") or "")
+            year_m = re.match(r"(\d{4})", rel_date)
+            out.append(
+                {
+                    "id": f"cat-{hashlib.sha1(target_url.encode('utf-8')).hexdigest()[:10]}",
+                    "source": "catalog",
+                    "source_label": "Apple Music Catalog",
+                    "kind": kind,
+                    "title": title,
+                    "artist": str(item.get("artistName") or "Unknown Artist").strip(),
+                    "album": album_name,
+                    "year": year_m.group(1) if year_m else "",
+                    "duration": dur,
+                    "track_count": track_count,
+                    "thumbnail": art or None,
+                    "url": target_url,
+                }
+            )
+    return out[:limit]
+
+
+def _normalize_ytdlp_search_entry(entry: dict[str, Any], source: str) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    vid = str(entry.get("id") or "").strip()
+    if source == "youtube":
+        if not raw_url.startswith("http") and vid:
+            raw_url = f"https://www.youtube.com/watch?v={vid}"
+        source_label = "YouTube"
+    else:
+        source_label = "SoundCloud"
+    if not raw_url.startswith("http"):
+        return None
+    title = str(entry.get("title") or "").strip()
+    if not title:
+        return None
+    artist = str(entry.get("artist") or entry.get("uploader") or entry.get("channel") or "").strip()
+    thumb = str(entry.get("thumbnail") or "").strip()
+    if not thumb and isinstance(entry.get("thumbnails"), list) and entry["thumbnails"]:
+        thumb = str(entry["thumbnails"][-1].get("url") or "").strip()
+    if not thumb and source == "youtube" and vid:
+        thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    return {
+        "id": f"{source[:2]}-{hashlib.sha1(raw_url.encode('utf-8')).hexdigest()[:10]}",
+        "source": source,
+        "source_label": source_label,
+        "kind": "track",
+        "title": title,
+        "artist": artist or "Unknown Artist",
+        "album": "",
+        "year": "",
+        "duration": float(entry.get("duration") or 0),
+        "track_count": 1,
+        "thumbnail": thumb or None,
+        "url": raw_url,
+    }
+
+
+def search_music_sources(
+    query: str,
+    *,
+    sources: str = "all",
+    limit: int = 12,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Search YouTube, SoundCloud, and Apple Music catalog metadata inline for Add Music."""
+    q = (query or "").strip()
+    if not q:
+        return {"query": "", "results": [], "counts": {"catalog": 0, "youtube": 0, "soundcloud": 0}}
+
+    src_mode = (sources or "all").strip().lower()
+    cookie_args = build_yt_dlp_cookie_args(cfg)
+    want_catalog = src_mode in {"all", "catalog"}
+    want_yt = src_mode in {"all", "youtube"}
+    want_sc = src_mode in {"all", "soundcloud"}
+
+    cat_items: list[dict[str, Any]] = []
+    yt_items: list[dict[str, Any]] = []
+    sc_items: list[dict[str, Any]] = []
+
+    def _run_cat() -> list[dict[str, Any]]:
+        return _search_catalog_itunes(q, limit=min(6, limit))
+
+    def _run_yt() -> list[dict[str, Any]]:
+        entries = _yt_dlp_search_entries(f"ytsearch{min(6, limit)}:{q}", cookie_args=cookie_args)
+        return [x for x in (_normalize_ytdlp_search_entry(e, "youtube") for e in entries) if x]
+
+    def _run_sc() -> list[dict[str, Any]]:
+        entries = _yt_dlp_search_entries(f"scsearch{min(4, limit)}:{q}")
+        return [x for x in (_normalize_ytdlp_search_entry(e, "soundcloud") for e in entries) if x]
+
+    futures: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        if want_catalog:
+            futures["catalog"] = pool.submit(_run_cat)
+        if want_yt:
+            futures["youtube"] = pool.submit(_run_yt)
+        if want_sc:
+            futures["soundcloud"] = pool.submit(_run_sc)
+
+        for key, fut in futures.items():
+            try:
+                res = fut.result(timeout=26)
+            except Exception:
+                res = []
+            if key == "catalog":
+                cat_items = res
+            elif key == "youtube":
+                yt_items = res
+            elif key == "soundcloud":
+                sc_items = res
+
+    combined: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for bucket in (cat_items, yt_items, sc_items):
+        for item in bucket:
+            u = item.get("url") or ""
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                combined.append(item)
+
+    return {
+        "query": q,
+        "results": combined[: max(limit, 18)],
+        "counts": {
+            "catalog": len(cat_items),
+            "youtube": len(yt_items),
+            "soundcloud": len(sc_items),
+        },
+    }
+
+
 def _probe_streaming_service_url(url: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve Qobuz/Tidal/Apple Music/Deezer/Spotify/Amazon Music metadata and match audio stream."""
     resolved = resolve_streaming_link(url)
