@@ -2510,10 +2510,10 @@ function TrackInspectorModal({ track, spItem, osLabels, onOpenLyrics, onReveal, 
     null,
     h(
       "div",
-      { className: "lv-modal-backdrop lv-drawer-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
+      { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
       h(
         "div",
-        { className: "lv-sheet lv-inspector-drawer" },
+        { className: "lv-sheet lv-modal lv-inspector-modal" },
         h(
           "div",
           { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
