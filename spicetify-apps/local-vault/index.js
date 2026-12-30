@@ -1230,11 +1230,11 @@ function LocalVaultApp() {
         "div",
         { className: "lv-empty lv-empty-card" },
         h("div", { className: "lv-empty-icon" }, h(Icon, { name: "music", size: 28 })),
-        h("div", { className: "lv-empty-title" }, "Your SpotiVault is empty"),
+        h("div", { className: "lv-empty-title" }, "Your Local Vault is empty"),
         h(
           "div",
           { className: "lv-empty-sub" },
-          "Download tracks from YouTube, SoundCloud, Qobuz, Tidal, or Apple Music, or point SpotiVault at a local music folder."
+          "Download tracks from YouTube, SoundCloud, Qobuz, Tidal, or Apple Music, or point Local Vault at a local music folder."
         ),
         h(
           "div",
@@ -2298,7 +2298,7 @@ function LocalVaultApp() {
       h(
         "div",
         null,
-        h("h1", { className: "lv-title" }, "SpotiVault"),
+        h("h1", { className: "lv-title" }, "Local Vault"),
         h(
           "p",
           { className: "lv-subtitle" },

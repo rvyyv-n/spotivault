@@ -240,7 +240,7 @@
         lvNavTipEl = document.createElement("div");
         lvNavTipEl.id = "lv-nav-tooltip";
         lvNavTipEl.setAttribute("role", "tooltip");
-        lvNavTipEl.textContent = "SpotiVault";
+        lvNavTipEl.textContent = "Local Vault";
         document.body.appendChild(lvNavTipEl);
       }
       const r = anchor.getBoundingClientRect();
@@ -317,7 +317,7 @@
       lvNavBtn = document.createElement("button");
       lvNavBtn.id = "lv-search-browse-btn";
       lvNavBtn.type = "button";
-      lvNavBtn.setAttribute("aria-label", "SpotiVault");
+      lvNavBtn.setAttribute("aria-label", "Local Vault");
       lvNavBtn.addEventListener("mouseenter", () => scheduleNavTooltip(lvNavBtn));
       lvNavBtn.addEventListener("mousedown", (e) => {
         e.preventDefault();
