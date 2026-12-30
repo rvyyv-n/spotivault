@@ -12,6 +12,8 @@ from typing import Any
 from platform_utils import get_shared_ssl_context
 
 _LRC_LINE_RE = re.compile(r"^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
+_LRC_ANY_TS_RE = re.compile(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
+_LRC_META_TAG_RE = re.compile(r"^\[[a-z]{2,8}:[^\]]*\]$", re.IGNORECASE)
 
 
 def get_sidecar_lrc_path(audio_path: str | Path) -> Path:
@@ -37,7 +39,7 @@ def read_sidecar_lyrics(audio_path: str | Path) -> dict[str, Any]:
             "source": "none",
         }
     try:
-        raw = lrc_path.read_text(encoding="utf-8", errors="replace").strip()
+        raw = lrc_path.read_text(encoding="utf-8-sig", errors="replace").strip()
     except OSError:
         raw = ""
     if not raw:
@@ -49,7 +51,13 @@ def read_sidecar_lyrics(audio_path: str | Path) -> dict[str, Any]:
             "source": "sidecar",
         }
     if has_synced_timestamps(raw):
-        plain = "\n".join(re.sub(r"^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*", "", ln) for ln in raw.splitlines()).strip()
+        plain_lines = []
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if _LRC_META_TAG_RE.match(s):
+                continue
+            plain_lines.append(_LRC_ANY_TS_RE.sub("", ln).strip())
+        plain = "\n".join(plain_lines).strip()
         return {
             "has_sidecar": True,
             "sidecar_path": str(lrc_path),
@@ -133,18 +141,23 @@ def fetch_lrclib_lyrics(
     try:
         items = _http_get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": " ".join(q_parts)}))
         if isinstance(items, list) and items:
-            # Prefer synced lyrics & closest duration
+            # Filter out obvious duration mismatches (>15s off when duration is known) & prefer synced lyrics
+            cands = []
+            for x in items:
+                if not isinstance(x, dict) or not (x.get("syncedLyrics") or x.get("plainLyrics")):
+                    continue
+                d = float(x.get("duration") or 0)
+                if duration > 0 and d > 0 and abs(d - duration) > 15.0:
+                    continue
+                cands.append(x)
+
             def _score(it: dict[str, Any]) -> tuple[int, float]:
                 has_sync = 1 if (it.get("syncedLyrics") or "").strip() else 0
                 d = float(it.get("duration") or 0)
                 dur_diff = abs(d - duration) if (duration > 0 and d > 0) else 5.0
                 return (has_sync, -dur_diff)
 
-            best = max(
-                [x for x in items if isinstance(x, dict) and (x.get("syncedLyrics") or x.get("plainLyrics"))],
-                key=_score,
-                default=None,
-            )
+            best = max(cands, key=_score, default=None)
             if best:
                 return {
                     "found": True,

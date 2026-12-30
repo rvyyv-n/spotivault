@@ -2319,6 +2319,7 @@ function LyricsModal({ track, onClose }) {
   const React = getReact();
   const h = React.createElement;
   const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
   const [fetching, setFetching] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [text, setText] = React.useState("");
@@ -2332,12 +2333,16 @@ function LyricsModal({ track, onClose }) {
     api(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`)
       .then((res) => {
         if (disposed) return;
+        setLoadFailed(false);
         setHasSidecar(Boolean(res.has_sidecar));
         setSidecarPath(res.sidecar_path || "");
         setText(res.synced_lyrics || res.plain_lyrics || "");
       })
       .catch((err) => {
-        if (!disposed) setStatusMsg(`Error: ${err.message}`);
+        if (!disposed) {
+          setLoadFailed(true);
+          setStatusMsg(`Error: ${err.message}`);
+        }
       })
       .finally(() => {
         if (!disposed) setLoading(false);
@@ -2455,7 +2460,7 @@ function LyricsModal({ track, onClose }) {
           "div",
           { style: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 } },
           h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: onClose }, "Close"),
-          h("button", { type: "button", className: "lv-btn lv-btn-primary", disabled: saving, onClick: handleSave }, saving ? "Saving…" : "Save .lrc Sidecar")
+          h("button", { type: "button", className: "lv-btn lv-btn-primary", disabled: saving || loading || (loadFailed && !text.trim()), onClick: handleSave }, saving ? "Saving…" : "Save .lrc Sidecar")
         )
       )
     )

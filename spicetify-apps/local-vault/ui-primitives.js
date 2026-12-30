@@ -1350,6 +1350,7 @@ function getTrackRowComponent() {
   function TrackRowImpl({
     t,
     index,
+    displayIndex = null,
     spReady,
     isImported,
     cloudImportAvailable = true,
@@ -1357,10 +1358,6 @@ function getTrackRowComponent() {
     hideAlbumColumn = false,
     reorderable = false,
     isDragTarget = false,
-    onDragStartRow,
-    onDragOverRow,
-    onDropRow,
-    onDragEndRow,
     uploadJob,
     isCurrent,
     isPlayingThis,
@@ -1379,10 +1376,10 @@ function getTrackRowComponent() {
       {
         className: `lv-track-row ${isSelected ? "selected" : ""} ${menuOpen ? "menu-open" : ""} ${isCurrent ? "playing" : ""} ${isDragTarget ? "lv-drag-over-row" : ""}`,
         draggable: Boolean(reorderable),
-        onDragStart: reorderable ? (e) => onDragStartRow?.(e, t.id) : undefined,
-        onDragOver: reorderable ? (e) => onDragOverRow?.(e, t.id) : undefined,
-        onDrop: reorderable ? (e) => onDropRow?.(e, t.id) : undefined,
-        onDragEnd: reorderable ? () => onDragEndRow?.() : undefined,
+        onDragStart: reorderable ? (e) => actionsRef.current.onDragStartRow?.(e, t.id) : undefined,
+        onDragOver: reorderable ? (e) => actionsRef.current.onDragOverRow?.(e, t.id) : undefined,
+        onDrop: reorderable ? (e) => actionsRef.current.onDropRow?.(e, t.id) : undefined,
+        onDragEnd: reorderable ? () => actionsRef.current.onDragEndRow?.() : undefined,
         onClick: (e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || selectMode) {
             e.preventDefault();
@@ -1413,7 +1410,7 @@ function getTrackRowComponent() {
               null,
               isPlayingThis
                 ? h("span", { className: "lv-eq", "aria-label": "Playing" }, h("span"), h("span"), h("span"))
-                : h("span", { className: "lv-idx-num", style: isCurrent ? { color: "var(--lv-accent)", fontWeight: 600 } : null }, index + 1),
+                : h("span", { className: "lv-idx-num", style: isCurrent ? { color: "var(--lv-accent)", fontWeight: 600 } : null }, displayIndex != null ? displayIndex : index + 1),
               h(
                 "button",
                 {

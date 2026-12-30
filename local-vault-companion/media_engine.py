@@ -1118,8 +1118,14 @@ def inspect_audio_technical(file_path: str | Path) -> dict[str, Any]:
 
 
 def _normalize_audio_lufs_in_place(file_path: Path) -> None:
-    """Apply EBU R128 -14 LUFS loudness normalization to a freshly downloaded audio file."""
+    """Apply EBU R128 -14 LUFS loudness normalization while preserving sample rate & cover art."""
     ext = file_path.suffix.lower().lstrip(".")
+    info = probe_audio_file(file_path)
+    tech = inspect_audio_technical(file_path)
+    src_sr = int(info.get("sample_rate") or 0) or 44100
+    bit_depth = int(tech.get("bit_depth") or 16)
+    has_art = bool(info.get("has_artwork")) and ext in {"m4a", "mp3", "flac"}
+
     tmp_out = file_path.with_name(f".{file_path.stem}.lufs.{ext}")
     cmd = [
         FFMPEG_BIN,
@@ -1130,16 +1136,19 @@ def _normalize_audio_lufs_in_place(file_path: Path) -> None:
         str(file_path),
         "-map",
         "0:a",
-        "-vn",
-        "-af",
-        "loudnorm=I=-14:TP=-1.5:LRA=11",
     ]
+    if has_art:
+        cmd += ["-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+    else:
+        cmd += ["-vn"]
+    cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", str(src_sr)]
     if ext == "mp3":
         cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
     elif ext in {"m4a", "mp4"}:
         cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
     elif ext == "wav":
-        cmd += ["-c:a", "pcm_s16le"]
+        wav_codec = "pcm_s24le" if bit_depth >= 24 else "pcm_s16le"
+        cmd += ["-c:a", wav_codec]
     elif ext == "flac":
         cmd += ["-c:a", "flac", "-compression_level", "5"]
     cmd += ["-map_metadata", "0", str(tmp_out)]
@@ -1764,14 +1773,17 @@ def convert_audio_file(
         cmd += ["-map", "0:a", "-vn"]
 
     if normalize_lufs:
-        cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
+        src_sr = int(info.get("sample_rate") or 0) or 44100
+        cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", str(src_sr)]
 
     if fmt == "mp3":
         cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
     elif fmt == "m4a":
         cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
     elif fmt == "wav":
-        cmd += ["-c:a", "pcm_s16le"]
+        tech = inspect_audio_technical(src) if normalize_lufs else {}
+        wav_codec = "pcm_s24le" if int(tech.get("bit_depth") or 16) >= 24 else "pcm_s16le"
+        cmd += ["-c:a", wav_codec]
     elif fmt == "flac":
         cmd += ["-c:a", "flac", "-compression_level", "5"]
 

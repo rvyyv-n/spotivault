@@ -379,18 +379,53 @@ class _EphemeralTransferSession:
         self.track_count = track_count
         self.total_size = total_size
         self.downloads = 0
+        self.active_downloads = 0
+        self.io_lock = threading.Lock()
         self.server: ThreadingHTTPServer | None = None
         self.port: int = 0
         self.closed = False
+
+    def cleanup_temp_if_idle(self) -> None:
+        with self.io_lock:
+            if not self.closed or self.active_downloads > 0:
+                return
+            tdir = self.temp_dir
+            self.temp_dir = None
+        if tdir and tdir.exists():
+            shutil.rmtree(tdir, ignore_errors=True)
+
+
+def cleanup_stale_transfer_dirs(max_age_seconds: int = 900) -> int:
+    """Remove orphaned `spotivault-qr-*` temp directories left behind by crashes/forced stops."""
+    removed = 0
+    tmp_root = Path(tempfile.gettempdir())
+    now = time.time()
+    try:
+        for entry in tmp_root.glob("spotivault-qr-*"):
+            if not entry.is_dir():
+                continue
+            try:
+                if (now - entry.stat().st_mtime) >= max_age_seconds:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return removed
 
 
 class TransferManager:
     """Manages opt-in temporary LAN download sessions with ephemeral tokens & QR codes."""
 
+    MAX_CONCURRENT_SESSIONS = 3
+
     def __init__(self, default_ttl_seconds: int = 300) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, _EphemeralTransferSession] = {}
+        self._order: list[str] = []
         self._default_ttl = default_ttl_seconds
+        cleanup_stale_transfer_dirs()
 
     def create_transfer(
         self,
@@ -414,26 +449,38 @@ class TransferManager:
         temp_dir: Path | None = None
         is_temp_zip = False
 
+        # Cap concurrent active LAN transfers so runaway requests cannot fill %TEMP%
+        evict_tokens: list[str] = []
+        with self._lock:
+            while len(self._order) >= self.MAX_CONCURRENT_SESSIONS:
+                evict_tokens.append(self._order.pop(0))
+        for tok in evict_tokens:
+            self.close_transfer(tok)
+
         if len(valid_paths) == 1:
             serve_path, dl_name = valid_paths[0]
             total_size = serve_path.stat().st_size
         else:
             is_temp_zip = True
             temp_dir = Path(tempfile.mkdtemp(prefix="spotivault-qr-"))
-            safe_label = "".join(ch if ch.isalnum() or ch in " -_()" else "_" for ch in (label or "SpotiVault Album")).strip()[:64] or "SpotiVault_Album"
-            dl_name = f"{safe_label}.zip"
-            serve_path = temp_dir / dl_name
-            seen_names: set[str] = set()
-            with zipfile.ZipFile(serve_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                for p, fname in valid_paths:
-                    arc = fname
-                    n = 2
-                    while arc.lower() in seen_names:
-                        arc = f"{Path(fname).stem} ({n}){Path(fname).suffix}"
-                        n += 1
-                    seen_names.add(arc.lower())
-                    zf.write(p, arcname=arc)
-            total_size = serve_path.stat().st_size
+            try:
+                safe_label = "".join(ch if ch.isalnum() or ch in " -_()" else "_" for ch in (label or "SpotiVault Album")).strip()[:64] or "SpotiVault_Album"
+                dl_name = f"{safe_label}.zip"
+                serve_path = temp_dir / dl_name
+                seen_names: set[str] = set()
+                with zipfile.ZipFile(serve_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for p, fname in valid_paths:
+                        arc = fname
+                        n = 2
+                        while arc.lower() in seen_names:
+                            arc = f"{Path(fname).stem} ({n}){Path(fname).suffix}"
+                            n += 1
+                        seen_names.add(arc.lower())
+                        zf.write(p, arcname=arc)
+                total_size = serve_path.stat().st_size
+            except Exception:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise
 
         session = _EphemeralTransferSession(
             token=token,
@@ -454,17 +501,17 @@ class TransferManager:
             def log_message(self, _fmt: str, *_args: Any) -> None:
                 return
 
-            def do_GET(self) -> None:
+            def _send_headers_for_session(self) -> int | None:
                 req_path = self.path.split("?", 1)[0].rstrip("/")
                 if session.closed or time.time() > session.expires_at:
                     self.send_error(HTTPStatus.GONE, "Transfer link expired")
-                    return
+                    return None
                 if req_path != f"/t/{session.token}":
                     self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-                    return
+                    return None
                 if not session.file_path.is_file():
                     self.send_error(HTTPStatus.GONE, "File unavailable")
-                    return
+                    return None
 
                 fsize = session.file_path.stat().st_size
                 ctype = "application/zip" if session.is_temp_zip else "application/octet-stream"
@@ -479,7 +526,20 @@ class TransferManager:
                 )
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
+                return fsize
+
+            def do_HEAD(self) -> None:
+                self._send_headers_for_session()
+
+            def do_GET(self) -> None:
+                with session.io_lock:
+                    if session.closed or time.time() > session.expires_at:
+                        self.send_error(HTTPStatus.GONE, "Transfer link expired")
+                        return
+                    session.active_downloads += 1
                 try:
+                    if self._send_headers_for_session() is None:
+                        return
                     with open(session.file_path, "rb") as fh:
                         while True:
                             chunk = fh.read(256 * 1024)
@@ -487,12 +547,23 @@ class TransferManager:
                                 break
                             self.wfile.write(chunk)
                     session.downloads += 1
-                    # Auto-expire 20s after successful download so mobile browsers finish saving cleanly
-                    threading.Timer(20.0, manager.close_transfer, args=(session.token,)).start()
+                    # Auto-expire 60s after successful download (daemon timer; gives iOS Safari room for retry)
+                    t_exp = threading.Timer(60.0, manager.close_transfer, args=(session.token,))
+                    t_exp.daemon = True
+                    t_exp.start()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
+                finally:
+                    with session.io_lock:
+                        session.active_downloads = max(0, session.active_downloads - 1)
+                    session.cleanup_temp_if_idle()
 
-        httpd = ThreadingHTTPServer((bind_host, 0), _TransferHandler)
+        try:
+            httpd = ThreadingHTTPServer((bind_host, 0), _TransferHandler)
+        except Exception:
+            if temp_dir and temp_dir.exists():
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
         httpd.daemon_threads = True
         session.server = httpd
         session.port = int(httpd.server_address[1])
@@ -502,6 +573,7 @@ class TransferManager:
 
         with self._lock:
             self._sessions[token] = session
+            self._order.append(token)
 
         # Enforce hard TTL auto-shutdown
         timer = threading.Timer(float(ttl), self.close_transfer, args=(token,))
@@ -527,17 +599,21 @@ class TransferManager:
     def close_transfer(self, token: str) -> bool:
         with self._lock:
             session = self._sessions.pop(token, None)
+            if token in self._order:
+                self._order.remove(token)
         if not session:
             return False
-        session.closed = True
+        with session.io_lock:
+            session.closed = True
         if session.server is not None:
             try:
                 session.server.shutdown()
                 session.server.server_close()
             except Exception:
                 pass
-        if session.temp_dir and session.temp_dir.exists():
-            shutil.rmtree(session.temp_dir, ignore_errors=True)
+        # Only delete temp_dir immediately when no download thread still holds the ZIP handle;
+        # active download threads call cleanup_temp_if_idle() in their finally block.
+        session.cleanup_temp_if_idle()
         return True
 
     def close_all(self) -> None:

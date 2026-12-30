@@ -945,6 +945,8 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                     raise ValueError("items list required")
                 edits = []
                 for it in raw_items:
+                    if not isinstance(it, dict):
+                        raise ValueError("Each reorder item must be an object")
                     tid = str(it.get("id") or "").strip()
                     if not tid:
                         continue
