@@ -1546,8 +1546,7 @@ function getTrackRowComponent() {
           ? spReady
             ? h(
                 "span",
-                { className: "lv-ready-pill ready", title: "Ready in Spotify — plays natively & adds to playlists" },
-                h(Icon, { name: "check", size: 11 }),
+                { className: "lv-ready-text ready", title: "Ready in Spotify — plays natively & adds to playlists" },
                 "Ready"
               )
             : !t.spotify_compatible
@@ -1555,14 +1554,13 @@ function getTrackRowComponent() {
                 "button",
                 {
                   type: "button",
-                  className: "lv-ready-pill warn clickable",
+                  className: "lv-ready-text warn clickable",
                   title: "Non-Spotify format — click to create a Spotify-ready M4A copy",
                   onClick: (e) => {
                     e.stopPropagation();
                     actionsRef.current.convertTrack?.(t);
                   },
                 },
-                h(Icon, { name: "convert", size: 11 }),
                 "Needs M4A"
               )
             : folderMissingInSpotify
@@ -1570,19 +1568,18 @@ function getTrackRowComponent() {
                 "button",
                 {
                   type: "button",
-                  className: "lv-ready-pill muted clickable",
+                  className: "lv-ready-text muted clickable",
                   title: `Folder not added in Spotify Settings > Local Files (${t.folder}) — click to copy path`,
                   onClick: (e) => {
                     e.stopPropagation();
                     actionsRef.current.copyFolderPath?.(t.folder);
                   },
                 },
-                h(Icon, { name: "folder", size: 11 }),
                 "Not in Spotify"
               )
             : h(
                 "span",
-                { className: "lv-ready-pill muted", title: "In a synced folder — waiting for Spotify to index this track" },
+                { className: "lv-ready-text muted", title: "In a synced folder — waiting for Spotify to index this track" },
                 "Not indexed"
               )
           : h(

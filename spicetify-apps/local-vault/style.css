@@ -2815,7 +2815,33 @@
   border: 1px solid var(--lv-hairline);
 }
 
-/* Smart Spotify Readiness Pills & Lossless Pair Tag */
+/* Smart Spotify Readiness Text (calm & plain when ready; pill kept only for modals) */
+.lv-ready-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--lv-subtext);
+}
+
+.lv-ready-text.warn {
+  color: var(--lv-warn);
+}
+
+.lv-ready-text.clickable {
+  cursor: pointer;
+}
+
+.lv-ready-text.clickable:hover {
+  text-decoration: underline;
+  color: var(--lv-text);
+}
+
 .lv-ready-pill {
   display: inline-flex;
   align-items: center;
