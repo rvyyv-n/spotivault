@@ -23,7 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config import CONFIG_DIR, get_spotify_sync_status, load_config, save_config
 from library_index import LibraryIndex
-from lyrics import enrich_lyrics_payload, fetch_lrclib_lyrics, get_or_fetch_track_lyrics, read_sidecar_lyrics, save_sidecar_lyrics
+from lyrics import (
+    enrich_lyrics_payload,
+    fetch_lyrics_multi_source,
+    get_or_fetch_track_lyrics,
+    read_sidecar_lyrics,
+    save_sidecar_lyrics,
+)
 from media_engine import (
     ConversionManager,
     DownloadManager,
@@ -992,7 +998,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 if not track:
                     self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
                     return
-                res = fetch_lrclib_lyrics(
+                res = fetch_lyrics_multi_source(
                     title=str(body.get("title") or track.get("title") or ""),
                     artist=str(body.get("artist") or track.get("artist") or ""),
                     album=str(body.get("album") or track.get("album") or ""),

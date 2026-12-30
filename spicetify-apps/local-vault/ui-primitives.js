@@ -2318,8 +2318,8 @@ function LiveLyricsView({
           h("div", { style: { fontSize: 24, fontWeight: 700, marginBottom: 8 } }, "No lyrics found for this track yet"),
           h(
             "div",
-            { style: { fontSize: 14, color: "var(--lv-subtext)", maxWidth: 420, marginBottom: 18, lineHeight: 1.5 } },
-            "Unreleased tracks and leaks may not be on LRCLIB — you can paste or attach a local .lrc file anytime."
+            { style: { fontSize: 14, color: "var(--lv-subtext)", maxWidth: 440, marginBottom: 18, lineHeight: 1.5 } },
+            "No match found on LRCLIB, NetEase, or lyrics.ovh. For rare leaks or demos, grab them from Genius or paste a local .lrc file."
           ),
           h(
             "div",
@@ -2333,10 +2333,21 @@ function LiveLyricsView({
                 "Add / Paste Lyrics (.lrc)"
               ),
             h(
+              "a",
+              {
+                href: `https://genius.com/search?q=${encodeURIComponent(`${displayArtist} ${displayTitle}`.trim())}`,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "lv-btn",
+                style: { textDecoration: "none" },
+              },
+              "Search Genius ↗"
+            ),
+            h(
               "button",
               { type: "button", className: "lv-btn", disabled: refetching, onClick: () => loadLyrics(true) },
               h(Icon, { name: "refresh", size: 14 }),
-              refetching ? "Searching…" : "Retry LRCLIB"
+              refetching ? "Searching…" : "Retry Auto-Fetch"
             )
           )
         ),
@@ -2382,7 +2393,13 @@ function LiveLyricsView({
           h(
             "div",
             { className: "lv-lyrics-footer" },
-            lyricsData?.source === "sidecar" ? "Loaded from local .lrc file" : "Synced lyrics provided by LRCLIB"
+            lyricsData?.source === "sidecar"
+              ? "Loaded from local .lrc file"
+              : lyricsData?.source === "netease"
+                ? "Synced lyrics provided by NetEase"
+                : lyricsData?.source === "lyrics.ovh"
+                  ? "Plain lyrics provided by lyrics.ovh"
+                  : "Synced lyrics provided by LRCLIB"
           )
         )
     )

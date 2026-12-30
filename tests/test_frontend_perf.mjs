@@ -273,6 +273,10 @@ function testSpicetifyModularBundle() {
   assert.ok(!/\bconfirm\s*\(/.test(codeNoComments), "Native browser confirm() popups must be replaced with ConfirmModal");
   const qdSrc = fs.readFileSync(path.join(repoRoot, "spicetify-extensions/local-vault-quickdrop.js"), "utf8");
   assert.ok(!qdSrc.includes("xWxKc65wzdsgLlhxW_rT"), "Fragile hashed Spotify CSS class must be removed from local-vault-quickdrop.js");
+  assert.ok(
+    !qdSrc.includes(".Root__right-sidebar, aside,"),
+    "Right-sidebar artist click fallback must not match bare <aside> (Spotify's Now Playing bar is an <aside>)"
+  );
 
   console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
 }

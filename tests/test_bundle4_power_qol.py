@@ -152,7 +152,7 @@ class LyricsTests(unittest.TestCase):
             lrc_mod._LRCLIB_MISS_CACHE.clear()
             with mock.patch.object(
                 lrc_mod,
-                "fetch_lrclib_lyrics",
+                "fetch_lyrics_multi_source",
                 return_value={
                     "found": True,
                     "source": "lrclib",
@@ -177,8 +177,8 @@ class LyricsTests(unittest.TestCase):
             leak_track = {"path": str(leak), "title": "Unreleased Demo", "artist": "Unknown", "album": "", "duration": 120.0}
             with mock.patch.object(
                 lrc_mod,
-                "fetch_lrclib_lyrics",
-                return_value={"found": False, "source": "lrclib", "synced_lyrics": "", "plain_lyrics": ""},
+                "fetch_lyrics_multi_source",
+                return_value={"found": False, "source": "none", "synced_lyrics": "", "plain_lyrics": ""},
             ) as mocked_miss:
                 r1 = lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True)
                 r2 = lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True)
@@ -188,6 +188,38 @@ class LyricsTests(unittest.TestCase):
                 # force_refetch bypasses negative cache
                 lrc_mod.get_or_fetch_track_lyrics(leak_track, auto_fetch=True, force_refetch=True)
                 self.assertEqual(mocked_miss.call_count, 2)
+
+    def test_multi_source_fallback_and_artist_aliases(self) -> None:
+        self.assertTrue(lrc_mod._artists_overlap("Kanye West, Ant Clemons", "Ye"))
+        self.assertFalse(lrc_mod._artists_overlap("Kanye West", "Dave, Snoh Aalegra"))
+        self.assertTrue(lrc_mod._titles_match("Cash To Burn (feat. Ant Clemons)", "Cash To Burn"))
+
+        with (
+            mock.patch.object(lrc_mod, "fetch_lrclib_lyrics", return_value={"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "lrclib"}),
+            mock.patch.object(
+                lrc_mod,
+                "fetch_netease_lyrics",
+                return_value={"found": True, "synced_lyrics": "[00:02.00] NetEase line", "plain_lyrics": "NetEase line", "source": "netease"},
+            ),
+            mock.patch.object(lrc_mod, "fetch_ovh_lyrics") as mocked_ovh,
+        ):
+            res = lrc_mod.fetch_lyrics_multi_source("Rare Song", "Kanye West", duration=180.0)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["source"], "netease")
+            self.assertEqual(mocked_ovh.call_count, 0)
+
+        with (
+            mock.patch.object(lrc_mod, "fetch_lrclib_lyrics", return_value={"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "lrclib"}),
+            mock.patch.object(lrc_mod, "fetch_netease_lyrics", return_value={"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "netease"}),
+            mock.patch.object(
+                lrc_mod,
+                "fetch_ovh_lyrics",
+                return_value={"found": True, "synced_lyrics": "", "plain_lyrics": "Line 1\nLine 2\nLine 3", "source": "lyrics.ovh"},
+            ),
+        ):
+            res2 = lrc_mod.fetch_lyrics_multi_source("Rare Plain", "Kanye West", duration=180.0)
+            self.assertTrue(res2["found"])
+            self.assertEqual(res2["source"], "lyrics.ovh")
 
 
 if __name__ == "__main__":

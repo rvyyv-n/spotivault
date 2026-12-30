@@ -1057,7 +1057,7 @@
       if (!artists.length) return;
       const artistLowSet = new Set(artists.map((a) => a.toLowerCase()));
       const fullJoined = artists.join(", ").toLowerCase();
-      const sidebars = document.querySelectorAll('.Root__right-sidebar, aside, [data-testid="NPV_Panel_OpenDiv"]');
+      const sidebars = document.querySelectorAll('.Root__right-sidebar, #Desktop_PanelContainer_Id, [data-testid="NPV_Panel_OpenDiv"]');
       for (const sb of sidebars) {
         sb.querySelectorAll('[data-encore-id="text"], span[dir="auto"]').forEach((node) => {
           if (node.closest("a[href], button, ul, li")) return;
@@ -1426,7 +1426,11 @@
       }
 
       // Case 1b: Hash-independent fallback for Right Now-Playing Pane artist text
-      const inRightSidebar = e.target?.closest?.('.Root__right-sidebar, aside, [data-testid="NPV_Panel_OpenDiv"]');
+      // (Explicitly exclude the bottom Now Playing bar, which is also an <aside> in Spotify!)
+      const inNowPlayingBar = e.target?.closest?.('[data-testid="now-playing-bar"], .Root__now-playing-bar, footer');
+      const inRightSidebar =
+        !inNowPlayingBar &&
+        e.target?.closest?.('.Root__right-sidebar, #Desktop_PanelContainer_Id, [data-testid="NPV_Panel_OpenDiv"]');
       if (inRightSidebar && !e.target?.closest?.("button, ul, li")) {
         const st = Spicetify.Platform?.PlayerAPI?.getState?.();
         if (isCurrentTrackLocal(st)) {
@@ -1434,7 +1438,7 @@
           const textNode = e.target?.closest?.('[data-encore-id="text"], span[dir="auto"]') || e.target;
           const clickedTxt = (textNode?.textContent || "").trim();
           const clickedLow = clickedTxt.toLowerCase();
-          if (clickedLow && artists.length) {
+          if (clickedLow && clickedTxt.length <= 140 && (textNode?.children?.length || 0) <= 2 && artists.length) {
             const directHit = artists.find((a) => a.toLowerCase() === clickedLow);
             const joinedLow = artists.join(", ").toLowerCase();
             if (directHit || clickedLow === joinedLow || splitLocalArtists(clickedTxt).some((p) => artists.some((a) => a.toLowerCase() === p.toLowerCase()))) {

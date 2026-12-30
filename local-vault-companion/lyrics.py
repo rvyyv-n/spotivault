@@ -18,14 +18,98 @@ _LRC_TS_TOKEN_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _LRC_ANY_TS_RE = re.compile(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
 _LRC_META_TAG_RE = re.compile(r"^\[[a-z]{2,8}:[^\]]*\]$", re.IGNORECASE)
 _TITLE_DECOR_RE = re.compile(
-    r"\s*(?:\((?:feat\.?|ft\.?|featuring|with|explicit(?:\s+version)?|clean(?:\s+version)?|deluxe|remaster(?:ed)?|bonus\s+track)[^)]*\)|\[(?:v\d+|demo|og|explicit|clean|remaster(?:ed)?)[^\]]*\])",
+    r"\s*(?:\((?:feat\.?|ft\.?|featuring|with|explicit(?:\s+version)?|clean(?:\s+version)?|deluxe|remaster(?:ed)?|bonus\s+track|og|demo|leak|unreleased|v\d+)[^)]*\)|\[(?:v\d+|demo|og|leak|unreleased|explicit|clean|remaster(?:ed)?)[^\]]*\])",
     re.IGNORECASE,
 )
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
-# Negative cache for LRCLIB misses so playing an unreleased track doesn't re-hit LRCLIB every time
+# Common artist aliases used on community LRC / leak uploads
+_ARTIST_ALIASES: dict[str, tuple[str, ...]] = {
+    "kanye west": ("Ye", "¥$", "Kanye", "Yeezy"),
+    "ye": ("Kanye West", "¥$"),
+    "tyler the creator": ("Tyler, The Creator",),
+    "the weeknd": ("Weeknd",),
+    "childish gambino": ("Donald Glover",),
+    "donald glover": ("Childish Gambino",),
+    "mf doom": ("DOOM",),
+    "travis scott": ("Travi$ Scott",),
+    "j cole": ("J. Cole",),
+    "playboi carti": ("Carti",),
+    "a$ap rocky": ("ASAP Rocky",),
+    "asap rocky": ("A$AP Rocky",),
+    "joey bada$$": ("Joey Badass",),
+    "ty dolla $ign": ("Ty Dolla Sign",),
+    "ke$ha": ("Kesha",),
+}
+
+# Negative cache for misses so playing an unreleased track doesn't re-hit external APIs every time
 _MISS_LOCK = threading.Lock()
 _LRCLIB_MISS_CACHE: dict[str, float] = {}
 _MISS_TTL_SEC = 1800.0  # 30 min
+
+
+def _norm_key(s: str) -> str:
+    return _NON_ALNUM_RE.sub("", (s or "").lower().replace("$", "s"))
+
+
+def _artist_aliases(artist: str) -> list[str]:
+    """Return primary artist plus well-known community aliases (deduplicated)."""
+    primary = _primary_artist_for_lyrics(artist)
+    out: list[str] = []
+    if primary and primary.lower() != "unknown artist":
+        out.append(primary)
+        low = primary.lower().strip()
+        norm_space = re.sub(r"[^a-z0-9$]+", " ", low).strip()
+        for key in (low, norm_space):
+            for alias in _ARTIST_ALIASES.get(key, ()):
+                if alias not in out:
+                    out.append(alias)
+        if "$" in primary:
+            s_var = primary.replace("$", "S")
+            if s_var not in out:
+                out.append(s_var)
+    return out
+
+
+def _artists_overlap(expected_artist: str, cand_artist: str) -> bool:
+    """True if candidate artist matches expected artist, an alias, or a collaborator."""
+    if not expected_artist or expected_artist.lower() == "unknown artist":
+        return True
+    cand_norm = _norm_key(cand_artist)
+    if not cand_norm:
+        return False
+    # Build set of acceptable artist keys (primary + aliases + explicit collaborators)
+    acceptable: set[str] = set()
+    for a in _artist_aliases(expected_artist):
+        k = _norm_key(a)
+        if k:
+            acceptable.add(k)
+    for part in re.split(r"\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*", expected_artist, flags=re.IGNORECASE):
+        k = _norm_key(part)
+        if len(k) >= 3:
+            acceptable.add(k)
+    # Match against whole candidate or split candidate collaborators
+    cand_parts = {cand_norm}
+    for part in re.split(r"\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*", cand_artist, flags=re.IGNORECASE):
+        k = _norm_key(part)
+        if k:
+            cand_parts.add(k)
+    for ak in acceptable:
+        if ak in cand_parts:
+            return True
+        if len(ak) >= 4 and any(ak in cp or cp in ak for cp in cand_parts if len(cp) >= 4):
+            return True
+    return False
+
+
+def _titles_match(expected_title: str, cand_title: str) -> bool:
+    ek = _norm_key(_clean_title_for_lyrics(expected_title))
+    ck = _norm_key(_clean_title_for_lyrics(cand_title))
+    if not ek or not ck:
+        return False
+    if ek == ck:
+        return True
+    return len(ek) >= 5 and len(ck) >= 5 and (ek in ck or ck in ek)
 
 
 def parse_lrc_lines(synced_text: str | None) -> list[dict[str, Any]]:
@@ -141,16 +225,54 @@ def save_sidecar_lyrics(audio_path: str | Path, lyrics_text: str, *, delete_if_e
     return read_sidecar_lyrics(audio_path)
 
 
-def _http_get_json(url: str, timeout: float = 8.0) -> Any:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "SpotiVault/1.0 (https://github.com/rvyyv-n/spotivault)",
-            "Accept": "application/json",
-        },
-    )
+def _http_get_json(
+    url: str,
+    timeout: float = 8.0,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+) -> Any:
+    hdrs = {
+        "User-Agent": "SpotiVault/1.0 (https://github.com/rvyyv-n/spotivault)",
+        "Accept": "application/json",
+        **(headers or {}),
+    }
+    req = urllib.request.Request(url, data=data, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout, context=get_shared_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _pick_best_lrclib(
+    items: list[Any],
+    clean_title: str,
+    clean_artist: str,
+    duration: float,
+    *,
+    require_artist_match: bool = False,
+    max_dur_diff: float = 15.0,
+) -> dict[str, Any] | None:
+    cands: list[dict[str, Any]] = []
+    for x in items:
+        if not isinstance(x, dict) or not (x.get("syncedLyrics") or x.get("plainLyrics")):
+            continue
+        if require_artist_match:
+            if not _artists_overlap(clean_artist, str(x.get("artistName") or "")):
+                continue
+            if not _titles_match(clean_title, str(x.get("trackName") or "")):
+                continue
+        d = float(x.get("duration") or 0)
+        if duration > 0 and d > 0 and abs(d - duration) > max_dur_diff:
+            continue
+        cands.append(x)
+
+    def _score(it: dict[str, Any]) -> tuple[int, int, int, float]:
+        has_sync = 1 if (it.get("syncedLyrics") or "").strip() else 0
+        art_ok = 1 if _artists_overlap(clean_artist, str(it.get("artistName") or "")) else 0
+        title_ok = 1 if _titles_match(clean_title, str(it.get("trackName") or "")) else 0
+        d = float(it.get("duration") or 0)
+        dur_diff = abs(d - duration) if (duration > 0 and d > 0) else 5.0
+        return (has_sync, art_ok, title_ok, -dur_diff)
+
+    return max(cands, key=_score, default=None)
 
 
 def fetch_lrclib_lyrics(
@@ -159,7 +281,10 @@ def fetch_lrclib_lyrics(
     album: str = "",
     duration: float = 0.0,
 ) -> dict[str, Any]:
-    """Fetch synced/plain lyrics from LRCLIB (free, no API key, stdlib HTTP)."""
+    """Fetch synced/plain lyrics from LRCLIB (free, no API key, stdlib HTTP).
+
+    Handles artist aliases (e.g. Kanye West <-> Ye) and alternate leak/edit durations.
+    """
     clean_title = (title or "").strip()
     clean_artist = (artist or "").strip()
     if not clean_title:
@@ -189,10 +314,20 @@ def fetch_lrclib_lyrics(
     except Exception:
         pass
 
-    # 2. Fallback to fuzzy search endpoint (tries cleaned title + primary artist as well)
+    # 2. Fuzzy search across primary artist + cleaned title + community aliases (e.g. Kanye West -> Ye)
     primary_art = _primary_artist_for_lyrics(clean_artist)
     stripped_title = _clean_title_for_lyrics(clean_title)
-    queries: list[str] = []
+    aliases = _artist_aliases(clean_artist)
+
+    query_specs: list[tuple[dict[str, str], bool]] = []
+    seen_q: set[str] = set()
+
+    def _add_q(qs: dict[str, str], strict_artist: bool) -> None:
+        key = urllib.parse.urlencode(sorted(qs.items()))
+        if key not in seen_q:
+            seen_q.add(key)
+            query_specs.append((qs, strict_artist))
+
     for a_cand, t_cand in (
         (clean_artist, clean_title),
         (primary_art, stripped_title),
@@ -200,31 +335,30 @@ def fetch_lrclib_lyrics(
     ):
         parts = [p for p in (a_cand if a_cand.lower() != "unknown artist" else "", t_cand) if p]
         q = " ".join(parts).strip()
-        if q and q not in queries:
-            queries.append(q)
+        if q:
+            _add_q({"q": q}, False)
 
-    for q in queries:
+    for alias in aliases[1:3]:
+        _add_q({"q": f"{alias} {stripped_title}".strip()}, True)
+
+    # Structured track_name fallback catches leaks filed under alternate artist tags (strictly verified)
+    if stripped_title:
+        _add_q({"track_name": stripped_title}, True)
+
+    relaxed_pool: list[dict[str, Any]] = []
+    for qs, strict_artist in query_specs:
         try:
-            items = _http_get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q}))
+            items = _http_get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(qs))
             if not isinstance(items, list) or not items:
                 continue
-            # Filter out obvious duration mismatches (>15s off when duration is known) & prefer synced lyrics
-            cands = []
-            for x in items:
-                if not isinstance(x, dict) or not (x.get("syncedLyrics") or x.get("plainLyrics")):
-                    continue
-                d = float(x.get("duration") or 0)
-                if duration > 0 and d > 0 and abs(d - duration) > 15.0:
-                    continue
-                cands.append(x)
-
-            def _score(it: dict[str, Any]) -> tuple[int, float]:
-                has_sync = 1 if (it.get("syncedLyrics") or "").strip() else 0
-                d = float(it.get("duration") or 0)
-                dur_diff = abs(d - duration) if (duration > 0 and d > 0) else 5.0
-                return (has_sync, -dur_diff)
-
-            best = max(cands, key=_score, default=None)
+            best = _pick_best_lrclib(
+                items,
+                clean_title,
+                clean_artist,
+                duration,
+                require_artist_match=strict_artist,
+                max_dur_diff=15.0,
+            )
             if best:
                 return {
                     "found": True,
@@ -235,10 +369,170 @@ def fetch_lrclib_lyrics(
                     "matched_artist": best.get("artistName") or clean_artist,
                     "source": "lrclib",
                 }
+            # Collect strong artist+title matches for a relaxed leak/edit duration pass (<= 45s)
+            for it in items:
+                if isinstance(it, dict) and (it.get("syncedLyrics") or it.get("plainLyrics")):
+                    relaxed_pool.append(it)
         except Exception:
             continue
 
+    if relaxed_pool:
+        best_relaxed = _pick_best_lrclib(
+            relaxed_pool,
+            clean_title,
+            clean_artist,
+            duration,
+            require_artist_match=True,
+            max_dur_diff=45.0,
+        )
+        if best_relaxed:
+            return {
+                "found": True,
+                "synced_lyrics": (best_relaxed.get("syncedLyrics") or "").strip(),
+                "plain_lyrics": (best_relaxed.get("plainLyrics") or "").strip(),
+                "instrumental": bool(best_relaxed.get("instrumental")),
+                "matched_title": best_relaxed.get("trackName") or clean_title,
+                "matched_artist": best_relaxed.get("artistName") or clean_artist,
+                "source": "lrclib",
+            }
+
     return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "lrclib"}
+
+
+def fetch_netease_lyrics(
+    title: str,
+    artist: str,
+    duration: float = 0.0,
+) -> dict[str, Any]:
+    """Fallback synced `.lrc` lookup via NetEase Cloud Music public search + lyric API."""
+    clean_title = _clean_title_for_lyrics(title)
+    clean_artist = (artist or "").strip()
+    if not clean_title:
+        return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "netease"}
+
+    primary = _primary_artist_for_lyrics(clean_artist)
+    query = f"{primary} {clean_title}".strip() if primary and primary.lower() != "unknown artist" else clean_title
+    try:
+        body = urllib.parse.urlencode({"s": query, "type": "1", "limit": "6"}).encode("utf-8")
+        data = _http_get_json(
+            "https://music.163.com/api/cloudsearch/pc",
+            timeout=7.0,
+            headers={
+                "Referer": "https://music.163.com/",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data=body,
+        )
+    except Exception:
+        return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "netease"}
+
+    songs = ((data.get("result") or {}).get("songs") or []) if isinstance(data, dict) else []
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        sid = song.get("id")
+        sname = str(song.get("name") or "")
+        sartists = ", ".join(str(a.get("name") or "") for a in (song.get("ar") or []) if isinstance(a, dict))
+        sdur = float(song.get("dt") or 0) / 1000.0
+        if not sid or not _titles_match(clean_title, sname):
+            continue
+        if clean_artist and not _artists_overlap(clean_artist, sartists):
+            continue
+        if duration > 0 and sdur > 0 and abs(sdur - duration) > 30.0:
+            continue
+        try:
+            ldata = _http_get_json(
+                f"https://music.163.com/api/song/lyric?id={int(sid)}&lv=1&kv=1&tv=-1",
+                timeout=7.0,
+                headers={"Referer": "https://music.163.com/"},
+            )
+            raw_lrc = str(((ldata.get("lrc") or {}).get("lyric") or "") if isinstance(ldata, dict) else "").strip()
+            if not raw_lrc or len(raw_lrc) < 25:
+                continue
+            if has_synced_timestamps(raw_lrc):
+                plain = "\n".join(
+                    _LRC_ANY_TS_RE.sub("", ln).strip()
+                    for ln in raw_lrc.splitlines()
+                    if ln.strip() and not _LRC_META_TAG_RE.match(ln.strip())
+                ).strip()
+                return {
+                    "found": True,
+                    "synced_lyrics": raw_lrc,
+                    "plain_lyrics": plain,
+                    "matched_title": sname,
+                    "matched_artist": sartists,
+                    "source": "netease",
+                }
+            return {
+                "found": True,
+                "synced_lyrics": "",
+                "plain_lyrics": raw_lrc,
+                "matched_title": sname,
+                "matched_artist": sartists,
+                "source": "netease",
+            }
+        except Exception:
+            continue
+
+    return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "netease"}
+
+
+def fetch_ovh_lyrics(title: str, artist: str) -> dict[str, Any]:
+    """Last-resort plain lyrics fallback via lyrics.ovh (free, no key)."""
+    clean_title = _clean_title_for_lyrics(title)
+    aliases = _artist_aliases(artist)
+    if not clean_title or not aliases:
+        return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "lyrics.ovh"}
+
+    for art in aliases[:2]:
+        try:
+            url = f"https://api.lyrics.ovh/v1/{urllib.parse.quote(art)}/{urllib.parse.quote(clean_title)}"
+            data = _http_get_json(url, timeout=6.0)
+            raw = str((data.get("lyrics") or "") if isinstance(data, dict) else "").replace("\r\n", "\n").strip()
+            if raw.lower().startswith("paroles de la chanson"):
+                raw = "\n".join(raw.splitlines()[1:]).strip()
+            if len(raw) >= 40 and len(raw.splitlines()) >= 3:
+                return {
+                    "found": True,
+                    "synced_lyrics": "",
+                    "plain_lyrics": raw,
+                    "matched_title": clean_title,
+                    "matched_artist": art,
+                    "source": "lyrics.ovh",
+                }
+        except Exception:
+            continue
+
+    return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "lyrics.ovh"}
+
+
+def fetch_lyrics_multi_source(
+    title: str,
+    artist: str,
+    album: str = "",
+    duration: float = 0.0,
+) -> dict[str, Any]:
+    """Auto-fallback lyrics chain: LRCLIB (with aliases/leak edits) -> NetEase -> lyrics.ovh."""
+    res = fetch_lrclib_lyrics(title=title, artist=artist, album=album, duration=duration)
+    if res.get("found") and res.get("synced_lyrics"):
+        return res
+
+    plain_fallback = res if res.get("found") else None
+
+    ne = fetch_netease_lyrics(title=title, artist=artist, duration=duration)
+    if ne.get("found") and ne.get("synced_lyrics"):
+        return ne
+    if not plain_fallback and ne.get("found"):
+        plain_fallback = ne
+
+    if plain_fallback:
+        return plain_fallback
+
+    ovh = fetch_ovh_lyrics(title=title, artist=artist)
+    if ovh.get("found"):
+        return ovh
+
+    return {"found": False, "synced_lyrics": "", "plain_lyrics": "", "source": "none"}
 
 
 def enrich_lyrics_payload(info: dict[str, Any]) -> dict[str, Any]:
@@ -291,7 +585,7 @@ def get_or_fetch_track_lyrics(
             if miss_ts and (now - miss_ts) < _MISS_TTL_SEC:
                 return enrich_lyrics_payload(sidecar)
 
-    fetched = fetch_lrclib_lyrics(title=title, artist=artist, album=album, duration=duration)
+    fetched = fetch_lyrics_multi_source(title=title, artist=artist, album=album, duration=duration)
     if fetched.get("found"):
         with _MISS_LOCK:
             _LRCLIB_MISS_CACHE.pop(miss_key, None)
@@ -299,7 +593,7 @@ def get_or_fetch_track_lyrics(
         if save_fetched and audio_path and text_to_save and Path(audio_path).is_file():
             try:
                 saved = save_sidecar_lyrics(audio_path, text_to_save)
-                saved["source"] = "lrclib"
+                saved["source"] = fetched.get("source") or "lrclib"
                 return enrich_lyrics_payload(saved)
             except OSError:
                 pass

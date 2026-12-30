@@ -2360,11 +2360,17 @@ function LyricsModal({ track, onSaved, onClose }) {
         method: "POST",
         body: JSON.stringify({ save: false }),
       });
+      const srcLabel =
+        res.source === "netease" ? "NetEase" : res.source === "lyrics.ovh" ? "lyrics.ovh" : "LRCLIB";
       if (!res.found) {
-        setStatusMsg("No matching lyrics found on LRCLIB — you can paste or attach a local .lrc file.");
+        setStatusMsg("No match across LRCLIB, NetEase, or lyrics.ovh — search Genius or paste/attach a local .lrc file.");
       } else {
         setText(res.synced_lyrics || res.plain_lyrics || "");
-        setStatusMsg(res.synced_lyrics ? "Loaded synced .lrc lyrics from LRCLIB (click Save Sidecar to keep)." : "Loaded plain lyrics from LRCLIB.");
+        setStatusMsg(
+          res.synced_lyrics
+            ? `Loaded synced .lrc lyrics from ${srcLabel} (click Save Sidecar to keep).`
+            : `Loaded plain lyrics from ${srcLabel} (click Save Sidecar to keep).`
+        );
       }
     } catch (err) {
       setStatusMsg(`Error: ${err.message}`);
@@ -2372,6 +2378,10 @@ function LyricsModal({ track, onSaved, onClose }) {
       setFetching(false);
     }
   }
+
+  const geniusSearchUrl = `https://genius.com/search?q=${encodeURIComponent(
+    `${track.primary_artist || track.artist || ""} ${track.title || ""}`.trim()
+  )}`;
 
   async function handleSave() {
     setSaving(true);
@@ -2432,13 +2442,24 @@ function LyricsModal({ track, onSaved, onClose }) {
             "button",
             { type: "button", className: "lv-btn lv-btn-sm lv-btn-soft", disabled: fetching, onClick: handleFetchLrclib },
             h(Icon, { name: "search", size: 13 }),
-            fetching ? "Searching LRCLIB…" : "Fetch from LRCLIB"
+            fetching ? "Searching sources…" : "Auto-Fetch Lyrics"
           ),
           h(
             "button",
             { type: "button", className: "lv-btn lv-btn-sm", onClick: () => fileRef.current?.click() },
             h(Icon, { name: "upload", size: 13 }),
             "Attach Local .lrc…"
+          ),
+          h(
+            "a",
+            {
+              href: geniusSearchUrl,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              className: "lv-btn lv-btn-sm lv-btn-ghost",
+              style: { textDecoration: "none" },
+            },
+            "Search Genius ↗"
           ),
           hasSidecar && h("span", { className: "lv-ready-pill ready" }, "Sidecar .lrc Saved")
         ),
