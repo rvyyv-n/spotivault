@@ -1,7 +1,7 @@
 [
   {
     "name": "SpotiVault",
-    "description": "Cross-platform (Windows, macOS & Linux) local music manager, streaming-link & YouTube downloader, automatic AI metadata & cover art tagger, native WAV artwork embedding, and Spotify Local Files integration.",
+    "description": "Cross-platform (Windows, macOS & Linux) local music vault for Spotify: streaming-link downloader, inline search, FLAC+M4A pairing, AI metadata & cover art tagging, native WAV artwork, live synced lyrics, and Wi-Fi QR phone transfer.",
     "preview": "images/local-vault-dark.png",
     "readme": "README.md",
     "authors": [

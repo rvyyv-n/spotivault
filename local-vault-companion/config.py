@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from platform_utils import normalize_path, path_key
+from platform_utils import atomic_replace, normalize_path, path_key
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -110,6 +110,96 @@ def _candidate_spotify_prefs_files() -> list[Path]:
         if udir.is_dir():
             prefs_files.extend(udir.glob("*/prefs"))
     return prefs_files
+
+
+def detect_spotify_prefs_local_dirs_strict() -> tuple[bool, list[str]]:
+    """Read Spotify's configured Local Files directories directly from the active user's prefs file.
+
+    Returns `(has_explicit_sources, dirs)` without injecting DEFAULT_DOWNLOAD_DIR.
+    Modern Spotify builds often store local-files sources in `local-files.bnk` rather than
+    writing `local-files.*` keys to `prefs`; when no `local-files.*` keys exist in `prefs`,
+    returns `(False, [])` so Sync Doctor reports unknown rather than raising false alarms.
+    """
+    prefs_files = _candidate_spotify_prefs_files()
+    if not prefs_files:
+        return False, []
+
+    # Prefer the most recently modified Spotify user prefs file (active desktop account)
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    for prefs_file in sorted(prefs_files, key=_mtime, reverse=True):
+        try:
+            content = prefs_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        parsed = parse_spotify_prefs_local_dirs(content, check_exists=False)
+        if parsed:
+            return True, parsed
+
+    return False, []
+
+
+def _is_path_covered_by_roots(target_path: str, roots: list[str]) -> bool:
+    """Return True if target_path matches or sits inside any root directory."""
+    tk = path_key(normalize_path(target_path)).replace("\\", "/")
+    if len(tk) > 1:
+        tk = tk.rstrip("/")
+    if not tk:
+        return False
+    for r in roots:
+        rk = path_key(normalize_path(r)).replace("\\", "/")
+        if len(rk) > 1:
+            rk = rk.rstrip("/")
+        if not rk:
+            continue
+        if rk == "/":
+            if tk.startswith("/"):
+                return True
+        elif tk == rk or tk.startswith(rk + "/"):
+            return True
+    return False
+
+
+def get_spotify_sync_status(
+    cfg: dict[str, Any] | None = None,
+    *,
+    prefs_found: bool | None = None,
+    spotify_local_dirs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare SpotiVault watched folders against Spotify's configured Local Files folders."""
+    active_cfg = cfg if cfg is not None else load_config()
+    if prefs_found is None or spotify_local_dirs is None:
+        prefs_found, spotify_local_dirs = detect_spotify_prefs_local_dirs_strict()
+
+    watched: list[str] = []
+    seen_w: set[str] = set()
+    candidates = list(active_cfg.get("watched_dirs") or [])
+    ready_dir = str(active_cfg.get("spotify_ready_dir") or "").strip()
+    if ready_dir:
+        candidates.append(ready_dir)
+    for d in candidates:
+        norm_d = normalize_path(d)
+        k = path_key(norm_d)
+        if norm_d and k not in seen_w:
+            seen_w.add(k)
+            watched.append(norm_d)
+
+    sp_dirs = [normalize_path(d) for d in (spotify_local_dirs or []) if str(d or "").strip()]
+    missing_in_spotify = [d for d in watched if not _is_path_covered_by_roots(d, sp_dirs)] if prefs_found else []
+    extra_in_spotify = [d for d in sp_dirs if not _is_path_covered_by_roots(d, watched)] if prefs_found else []
+
+    return {
+        "prefs_found": bool(prefs_found),
+        "spotify_local_dirs": sp_dirs,
+        "watched_dirs": watched,
+        "missing_in_spotify": missing_in_spotify,
+        "extra_in_spotify": extra_in_spotify,
+        "in_sync": (not prefs_found) or (len(missing_in_spotify) == 0),
+    }
 
 
 def detect_spotify_local_dirs() -> list[str]:
@@ -241,12 +331,16 @@ def default_config() -> dict[str, Any]:
         "host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
         "download_dir": primary,
+        "spotify_ready_dir": "",  # empty = <download_dir>/<Artist>/<Album>/
         "watched_dirs": watched,
         "default_format": "best_spotify",
         "organize_by_artist_album": False,
         "embed_artwork": True,
         "embed_metadata": True,
         "clean_titles": True,
+        "deduplicate_lossless_pairs": True,
+        "fold_single_track_albums": False,
+        "normalize_lufs": False,
         # YouTube / yt-dlp authentication cookies (optional)
         "yt_cookies_mode": "none",  # none | browser | file
         "yt_cookies_browser": "",   # firefox | chrome | edge | brave | safari | opera | vivaldi | chromium
@@ -267,6 +361,12 @@ def ensure_dirs(cfg: dict[str, Any]) -> None:
     ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dl_dir = Path(cfg["download_dir"]).expanduser()
     dl_dir.mkdir(parents=True, exist_ok=True)
+    ready_raw = str(cfg.get("spotify_ready_dir") or "").strip()
+    if ready_raw:
+        try:
+            Path(ready_raw).expanduser().mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
 
 def load_config() -> dict[str, Any]:
@@ -283,9 +383,14 @@ def load_config() -> dict[str, Any]:
                 pass
 
         # Normalize & deduplicate paths across OS case/slash rules
+        raw_ready = str(defaults.get("spotify_ready_dir") or "").strip()
+        defaults["spotify_ready_dir"] = normalize_path(raw_ready) if raw_ready else ""
+        watched_in = list(defaults.get("watched_dirs", []) or [])
+        if defaults["spotify_ready_dir"]:
+            watched_in.append(defaults["spotify_ready_dir"])
         defaults["download_dir"], defaults["watched_dirs"] = _normalize_watched_dirs(
             defaults.get("download_dir", ""),
-            defaults.get("watched_dirs", []),
+            watched_in,
         )
 
         # Normalize artist_aliases keys to lowercase & prevent circular loops
@@ -305,12 +410,16 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
         current = load_config()
         allowed_keys = {
             "download_dir",
+            "spotify_ready_dir",
             "watched_dirs",
             "default_format",
             "organize_by_artist_album",
             "embed_artwork",
             "embed_metadata",
             "clean_titles",
+            "deduplicate_lossless_pairs",
+            "fold_single_track_albums",
+            "normalize_lufs",
             "yt_cookies_mode",
             "yt_cookies_browser",
             "yt_cookies_file",
@@ -329,9 +438,14 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 else:
                     current[key] = cfg[key]
 
+        raw_ready = str(current.get("spotify_ready_dir") or "").strip()
+        current["spotify_ready_dir"] = normalize_path(raw_ready) if raw_ready else ""
+        watched_in = list(current.get("watched_dirs", []) or [])
+        if current["spotify_ready_dir"]:
+            watched_in.append(current["spotify_ready_dir"])
         current["download_dir"], current["watched_dirs"] = _normalize_watched_dirs(
             current.get("download_dir", ""),
-            current.get("watched_dirs", []),
+            watched_in,
         )
         _sanitize_cookie_settings(current)
 
@@ -341,7 +455,7 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(current, indent=2))
-            os.replace(tmp_name, CONFIG_FILE)
+            atomic_replace(tmp_name, CONFIG_FILE)
         finally:
             if os.path.exists(tmp_name):
                 try:

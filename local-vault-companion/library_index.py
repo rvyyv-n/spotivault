@@ -32,6 +32,7 @@ from config import (
 )
 from platform_utils import (
     IS_WINDOWS,
+    atomic_replace,
     is_hidden_or_system_dir,
     move_to_trash,
     normalize_path,
@@ -88,12 +89,140 @@ PER_ARTIST_ALBUM_BUCKETS = {
 }
 
 
+LOSSLESS_EXTENSIONS = {"flac", "wav", "aiff", "aif"}
+
+
 def is_single_album(album_name: str | None) -> bool:
     return (album_name or "").strip().lower() in LOOSE_SINGLE_BUCKETS
 
 
 def _norm_album_key(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def _norm_pair_text(val: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (val or "").lower())
+
+
+def _pair_tracks_lossless_and_native(
+    tracks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
+    """Collapse matching lossless (FLAC/WAV/AIFF) + Spotify-native (M4A/MP3/MP4) pairs into one entry.
+
+    Returns `(visible_tracks, bidirectional_pair_map, pair_records)`.
+    Prefers Spotify-native playback on the visible track while attaching lossless archive metadata
+    (`has_lossless_pair`, `paired_lossless_*`) so tag/artwork edits sync to both files.
+    """
+    # Group candidate tracks by normalized (primary_artist, title)
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for t in tracks:
+        title_k = _norm_pair_text(t.get("title"))
+        if not title_k:
+            continue
+        art_k = _norm_pair_text(t.get("primary_artist"))
+        if not art_k or art_k == "unknownartist":
+            # Require stem match when artist is unknown so unrelated tracks never collapse
+            stem_k = _norm_pair_text(Path(t.get("filename") or t.get("path") or "").stem)
+            key = ("__stem__", stem_k or title_k)
+        else:
+            key = (art_k, title_k)
+        buckets[key].append(t)
+
+    hidden_ids: set[str] = set()
+    pair_map: dict[str, str] = {}
+    pair_records: list[dict[str, Any]] = []
+
+    native_ext_rank = {"m4a": 3, "mp4": 2, "mp3": 1}
+    lossless_ext_rank = {"flac": 3, "wav": 2, "aiff": 1, "aif": 1}
+
+    for items in buckets.values():
+        if len(items) < 2:
+            continue
+        natives = [t for t in items if (t.get("ext") or "").lower() in {"m4a", "mp3", "mp4"}]
+        lossless = [t for t in items if (t.get("ext") or "").lower() in LOSSLESS_EXTENSIONS]
+        if not natives or not lossless:
+            continue
+
+        # Sort highest quality first so deterministic 1-to-1 greedy pairing picks the best pair
+        natives.sort(
+            key=lambda x: (
+                native_ext_rank.get((x.get("ext") or "").lower(), 0),
+                int(x.get("bitrate") or 0),
+                int(x.get("size") or 0),
+            ),
+            reverse=True,
+        )
+        lossless.sort(
+            key=lambda x: (
+                lossless_ext_rank.get((x.get("ext") or "").lower(), 0),
+                int(x.get("sample_rate") or 0),
+                int(x.get("bitrate") or 0),
+                int(x.get("size") or 0),
+            ),
+            reverse=True,
+        )
+
+        used_lossless: set[str] = set()
+        for nat in natives:
+            nat_dur = float(nat.get("duration") or 0)
+            if nat_dur <= 0:
+                continue
+            nat_alb = (nat.get("album") or "").strip()
+            nat_alb_k = "" if is_single_album(nat_alb) else _norm_album_key(nat_alb)
+            nat_folder_k = path_key(nat.get("folder") or "")
+            best_ll = None
+            for ll in lossless:
+                if ll["id"] in used_lossless:
+                    continue
+                ll_dur = float(ll.get("duration") or 0)
+                if ll_dur <= 0 or abs(nat_dur - ll_dur) > 2.5:
+                    continue
+                ll_alb = (ll.get("album") or "").strip()
+                ll_alb_k = "" if is_single_album(ll_alb) else _norm_album_key(ll_alb)
+                same_folder = bool(nat_folder_k and nat_folder_k == path_key(ll.get("folder") or ""))
+                # Require matching album context (both same named album, both loose singles, or same folder)
+                if nat_alb_k and ll_alb_k:
+                    if nat_alb_k != ll_alb_k:
+                        continue
+                elif (nat_alb_k or ll_alb_k) and not same_folder:
+                    continue
+                best_ll = ll
+                break
+            if best_ll is None:
+                continue
+
+            used_lossless.add(best_ll["id"])
+            hidden_ids.add(best_ll["id"])
+            pair_map[nat["id"]] = best_ll["id"]
+            pair_map[best_ll["id"]] = nat["id"]
+
+            nat["has_lossless_pair"] = True
+            nat["paired_lossless_id"] = best_ll["id"]
+            nat["paired_lossless_path"] = best_ll["path"]
+            nat["paired_lossless_ext"] = best_ll["ext"]
+            nat["paired_lossless_bitrate"] = best_ll.get("bitrate") or 0
+            nat["paired_lossless_sample_rate"] = best_ll.get("sample_rate") or 0
+            nat["paired_lossless_size"] = best_ll.get("size") or 0
+            if not nat.get("artwork_url") and best_ll.get("artwork_url"):
+                nat["artwork_url"] = best_ll["artwork_url"]
+                nat["has_artwork"] = True
+
+            pair_records.append(
+                {
+                    "native_id": nat["id"],
+                    "lossless_id": best_ll["id"],
+                    "native_ext": nat["ext"],
+                    "lossless_ext": best_ll["ext"],
+                    "title": nat.get("title") or "",
+                    "artist": nat.get("primary_artist") or "",
+                }
+            )
+
+    visible = [t for t in tracks if t["id"] not in hidden_ids]
+    for t in visible:
+        if "has_lossless_pair" not in t:
+            t["has_lossless_pair"] = False
+    return visible, pair_map, pair_records
 
 
 def track_id_for_path(path: str) -> str:
@@ -160,9 +289,12 @@ class LibraryIndex:
     def __init__(self, db_path: Path = DB_FILE) -> None:
         self._db_path = db_path
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
         self._version = 0
         self._snap_cache_key: tuple[Any, ...] | None = None
         self._snap_cache_val: dict[str, Any] | None = None
+        self._pair_map: dict[str, str] = {}
+        self._pair_map_version: int = -1
         self._init_db()
 
     def _invalidate_cache(self) -> None:
@@ -347,7 +479,16 @@ class LibraryIndex:
         return tuple(sorted((k, v[0], v[1]) for k, v in seen.items()))
 
     def scan_directories(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
-        """Incrementally scan all watched directories for audio files."""
+        """Incrementally scan all watched directories for audio files.
+
+        Serializes concurrent scans via `_scan_lock` while keeping `ffprobe` completely outside
+        `self._lock` so HTTP reads/edits never block, and re-validates both disk stat and DB row
+        freshness before writing each probed result to prevent TOCTOU overwrites.
+        """
+        with self._scan_lock:
+            return self._scan_directories_serialized(watched_dirs, force=force)
+
+    def _scan_directories_serialized(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
         # Map canonical path_key -> (normalized_path, mtime_ns, size) so Windows case/slash variants never duplicate rows
         discovered: dict[str, tuple[str, int, int]] = {}
         for raw_dir in watched_dirs:
@@ -379,6 +520,7 @@ class LibraryIndex:
         updated = 0
         removed = 0
 
+        # Step 1: Read existing index state under a brief lock, then release immediately
         with self._lock, self._connect() as conn:
             existing_by_key: dict[str, tuple[str, int, int]] = {}
             duplicate_db_paths: list[str] = []
@@ -389,49 +531,72 @@ class LibraryIndex:
                 else:
                     existing_by_key[ek] = (row["path"], row["mtime_ns"], row["size"])
 
-            if duplicate_db_paths:
-                conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in duplicate_db_paths])
-                removed += len(duplicate_db_paths)
+        stale_paths = [db_path for ek, (db_path, _mt, _sz) in existing_by_key.items() if ek not in discovered]
 
-            # Remove stale entries no longer on disk or outside watched dirs
-            stale_paths = [db_path for ek, (db_path, _mt, _sz) in existing_by_key.items() if ek not in discovered]
-            if stale_paths:
-                conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in stale_paths])
-                removed += len(stale_paths)
+        # Step 2: Run ffprobe concurrently COMPLETELY OUTSIDE the SQLite lock so HTTP reads never block
+        to_probe: list[tuple[str, str]] = []
+        for fkey, (norm_path, mtime_ns, fsize) in discovered.items():
+            ex = existing_by_key.get(fkey)
+            if force or ex is None or (ex[1], ex[2]) != (mtime_ns, fsize) or ex[0] != norm_path:
+                to_probe.append((fkey, norm_path))
 
-            # Probe new or modified files concurrently (~5x faster on full rescans)
-            to_probe: list[tuple[str, str]] = []
-            for fkey, (norm_path, mtime_ns, fsize) in discovered.items():
-                ex = existing_by_key.get(fkey)
-                if force or ex is None or (ex[1], ex[2]) != (mtime_ns, fsize) or ex[0] != norm_path:
-                    to_probe.append((fkey, norm_path))
+        probed: list[tuple[str, str, dict[str, Any] | None]] = []
+        if to_probe:
+            def _safe_probe(item: tuple[str, str]) -> tuple[str, str, dict[str, Any] | None]:
+                fk, p = item
+                try:
+                    return fk, p, probe_audio_file(p)
+                except Exception:
+                    return fk, p, None
 
-            if to_probe:
-                def _safe_probe(item: tuple[str, str]) -> tuple[str, str, dict[str, Any] | None]:
-                    fk, p = item
-                    try:
-                        return fk, p, probe_audio_file(p)
-                    except Exception:
-                        return fk, p, None
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                probed = list(pool.map(_safe_probe, to_probe))
 
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    probed = list(pool.map(_safe_probe, to_probe))
+        # Step 3: Batch-apply deletes & upserts inside one short SQLite write transaction,
+        # re-validating disk & DB state so concurrent edits/deletes during probing are never clobbered
+        if duplicate_db_paths or stale_paths or probed:
+            with self._lock, self._connect() as conn:
+                if duplicate_db_paths:
+                    conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in duplicate_db_paths])
+                    removed += len(duplicate_db_paths)
+
+                if stale_paths:
+                    # Only delete stale paths that still don't exist on disk (guards against concurrent move/import)
+                    actually_stale = [p for p in stale_paths if not os.path.exists(p)]
+                    if actually_stale:
+                        conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in actually_stale])
+                        removed += len(actually_stale)
+
+                cur_rows_by_key: dict[str, tuple[str, int, int]] = {}
+                for row in conn.execute("SELECT path, mtime_ns, size FROM tracks"):
+                    cur_rows_by_key[path_key(row["path"])] = (row["path"], row["mtime_ns"], row["size"])
 
                 for fkey, _path_str, info in probed:
                     if not info:
                         continue
-                    ex = existing_by_key.get(fkey)
-                    if ex is not None and ex[0] != info["path"]:
-                        conn.execute("DELETE FROM tracks WHERE path = ?", (ex[0],))
+                    # Skip if file was deleted/moved or rewritten on disk while ffprobe was running
+                    try:
+                        live_st = os.stat(info["path"])
+                    except OSError:
+                        continue
+                    if live_st.st_mtime_ns != info["mtime_ns"] or live_st.st_size != info["size"]:
+                        continue
+                    # Skip if another writer (e.g. Tag Editor) updated this DB row since Step 1
+                    orig_ex = existing_by_key.get(fkey)
+                    cur_ex = cur_rows_by_key.get(fkey)
+                    if cur_ex is not None and cur_ex != orig_ex:
+                        continue
+                    if cur_ex is not None and cur_ex[0] != info["path"]:
+                        conn.execute("DELETE FROM tracks WHERE path = ?", (cur_ex[0],))
                     self._upsert_track(conn, info)
-                    if fkey in existing_by_key:
+                    if orig_ex is not None:
                         updated += 1
                     else:
                         added += 1
 
-            conn.commit()
-            if added or updated or removed:
-                self._invalidate_cache()
+                conn.commit()
+                if added or updated or removed:
+                    self._invalidate_cache()
 
         return {
             "total": len(discovered),
@@ -700,16 +865,32 @@ class LibraryIndex:
         d["artwork_url"] = f"/api/artwork/{d['id']}?v={d['mtime_ns']}" if d["has_artwork"] else None
         return d
 
-    def get_library_snapshot(self, watched_dirs: list[str], aliases: dict[str, str] | None = None) -> dict[str, Any]:
+    def get_library_snapshot(
+        self,
+        watched_dirs: list[str],
+        aliases: dict[str, str] | None = None,
+        *,
+        deduplicate_pairs: bool | None = None,
+        fold_single_track_albums: bool | None = None,
+    ) -> dict[str, Any]:
         """Return tracks + rich aggregated Albums, Artists, Folders, Duplicates, and stats (cached in memory)."""
+        cfg = None
+        if aliases is None or deduplicate_pairs is None or fold_single_track_albums is None:
+            cfg = load_config()
         if aliases is None:
-            aliases = load_config().get("artist_aliases") or {}
+            aliases = (cfg or {}).get("artist_aliases") or {}
+        if deduplicate_pairs is None:
+            deduplicate_pairs = bool((cfg or {}).get("deduplicate_lossless_pairs", True))
+        if fold_single_track_albums is None:
+            fold_single_track_albums = bool((cfg or {}).get("fold_single_track_albums", False))
 
         norm_watched = [normalize_path(d) for d in watched_dirs]
         cache_key = (
             self._version,
             tuple(path_key(d) for d in norm_watched),
             tuple(sorted(aliases.items())),
+            bool(deduplicate_pairs),
+            bool(fold_single_track_albums),
         )
         with self._lock:
             if self._snap_cache_key == cache_key and self._snap_cache_val is not None:
@@ -719,14 +900,26 @@ class LibraryIndex:
                     "SELECT * FROM tracks ORDER BY added_at DESC, album COLLATE NOCASE ASC, disc_number ASC, track_number ASC, title COLLATE NOCASE ASC"
                 ).fetchall()
 
-        tracks = [self._row_to_dict(r) for r in rows]
-        for t in tracks:
+        raw_tracks = [self._row_to_dict(r) for r in rows]
+        for t in raw_tracks:
             t["primary_artist"] = extract_primary_artist(
                 t.get("artist", ""), t.get("album_artist", ""), aliases
             )
             t["artists"] = extract_track_artists(t.get("artist", ""), aliases)
             if not t["artists"] and t["primary_artist"] and t["primary_artist"] != "Unknown Artist":
                 t["artists"] = [t["primary_artist"]]
+
+        if deduplicate_pairs:
+            tracks, pair_map, pair_records = _pair_tracks_lossless_and_native(raw_tracks)
+        else:
+            tracks = raw_tracks
+            for t in tracks:
+                t["has_lossless_pair"] = False
+            pair_map = {}
+            pair_records = []
+        with self._lock:
+            self._pair_map = pair_map
+            self._pair_map_version = self._version
 
         # Build Albums:
         # - Loose tracks ("Singles", "Single", "Unknown Album", "") are tracked in `single_track_ids`
@@ -780,6 +973,11 @@ class LibraryIndex:
         #    without bridging unrelated years.
         for _nk, items in named_by_norm.items():
             if len(items) == 1:
+                if fold_single_track_albums:
+                    only = items[0]
+                    if _norm_album(only.get("album") or "") == _norm_album(only.get("title") or ""):
+                        single_track_ids.append(only["id"])
+                        continue
                 album_buckets.append(items)
                 continue
 
@@ -1043,6 +1241,18 @@ class LibraryIndex:
                     if pk in artist_groups:
                         artist_raw_variants[pk].add(part)
 
+        # Track which artists are main artists / authors (primary_artist on >=1 track or canonical artist of >=1 album)
+        main_artist_track_counts: dict[str, int] = defaultdict(int)
+        for t in tracks:
+            p = (t.get("primary_artist") or "").strip().lower()
+            if p:
+                main_artist_track_counts[p] += 1
+        main_album_artist_keys: set[str] = {
+            (alb.get("artist") or "").strip().lower()
+            for alb in albums
+            if (alb.get("artist") or "").strip()
+        }
+
         artists = []
         for art_k, items in artist_groups.items():
             counts = artist_name_counts[art_k]
@@ -1056,10 +1266,14 @@ class LibraryIndex:
             distinct_albums = sorted({x["album"] for x in items if x["album"] and x["album"].strip().lower() not in loose_single_buckets})
             album_ids = sorted({track_to_album_id[x["id"]] for x in items if x["id"] in track_to_album_id})
             raw_variants = sorted(artist_raw_variants.get(art_k) or {canon_name})
+            main_tc = int(main_artist_track_counts.get(art_k, 0))
+            is_main = bool(main_tc > 0 or art_k in main_album_artist_keys)
             artists.append(
                 {
                     "id": hashlib.sha1(canon_name.lower().encode()).hexdigest()[:14],
                     "name": canon_name,
+                    "is_main_artist": is_main,
+                    "main_track_count": main_tc,
                     "track_count": len(items),
                     "album_count": len(album_ids),
                     "albums": distinct_albums,
@@ -1072,7 +1286,7 @@ class LibraryIndex:
                     "added_at": max(x["added_at"] for x in items),
                 }
             )
-        artists.sort(key=lambda a: (-a["track_count"], a["name"].lower()))
+        artists.sort(key=lambda a: (0 if a["is_main_artist"] else 1, -a["track_count"], a["name"].lower()))
 
         # Folders summary (deduplicated via path_key so Windows case variants merge cleanly)
         folder_counts: dict[str, int] = defaultdict(int)
@@ -1121,9 +1335,12 @@ class LibraryIndex:
             "watched_dirs": norm_watched,
             "stats": {
                 "track_count": len(tracks),
+                "raw_track_count": len(raw_tracks),
+                "paired_lossless_count": len(pair_records),
                 "album_count": len(albums),
                 "singles_count": len(single_track_ids),
                 "artist_count": len(artists),
+                "main_artist_count": sum(1 for a in artists if a.get("is_main_artist")),
                 "total_size": total_size,
                 "total_duration": round(total_duration, 1),
                 "needs_metadata": needs_metadata,
@@ -1133,6 +1350,7 @@ class LibraryIndex:
                 "redundant_duplicate_count": duplicates["redundant_count"],
                 "scanned_at": int(time.time()),
             },
+            "lossless_pairs": pair_records,
         }
         with self._lock:
             self._snap_cache_key = cache_key
@@ -1384,6 +1602,27 @@ class LibraryIndex:
             except Exception:
                 return False
 
+    def _find_pair_partner_id(self, track_id: str) -> str | None:
+        """Locate the paired lossless/Spotify-native counterpart for `track_id`, if any."""
+        cfg = load_config()
+        if not cfg.get("deduplicate_lossless_pairs", True):
+            return None
+        with self._lock:
+            if self._pair_map_version == self._version:
+                return self._pair_map.get(track_id)
+            with self._connect() as conn:
+                rows = conn.execute("SELECT * FROM tracks").fetchall()
+            aliases = cfg.get("artist_aliases") or {}
+            raw_tracks = [self._row_to_dict(r) for r in rows]
+            for t in raw_tracks:
+                t["primary_artist"] = extract_primary_artist(
+                    t.get("artist", ""), t.get("album_artist", ""), aliases
+                )
+            _, pair_map, _ = _pair_tracks_lossless_and_native(raw_tracks)
+            self._pair_map = pair_map
+            self._pair_map_version = self._version
+            return pair_map.get(track_id)
+
     def update_track(
         self,
         track_id: str,
@@ -1393,11 +1632,13 @@ class LibraryIndex:
         fallback_artwork_url: str | None = None,
         artwork_path: str | Path | None = None,
         propagate_album_art: bool = True,
+        sync_paired: bool = True,
     ) -> dict[str, Any]:
         track = self.get_track(track_id)
         if not track:
             raise FileNotFoundError("Track not found in index")
 
+        partner_id = self._find_pair_partner_id(track_id) if sync_paired else None
         old_mtime_ns = int(track.get("mtime_ns") or 0)
         has_explicit_art = bool((artwork_url or "").strip() or (artwork_base64 or "").strip() or artwork_path)
         old_album = (track.get("album") or "").strip()
@@ -1444,9 +1685,12 @@ class LibraryIndex:
             conn.commit()
             self._invalidate_cache()
 
-        # Immediately evict superseded mtime thumbnail so stale art-cache files never accumulate
-        if old_mtime_ns and old_mtime_ns != updated.get("mtime_ns"):
+        # Evict superseded art-cache thumbnail — INCLUDING same-mtime_ns fast rewrites when new art was written
+        new_mtime_ns = int(updated.get("mtime_ns") or 0)
+        if old_mtime_ns and (old_mtime_ns != new_mtime_ns or has_explicit_art or should_inherit):
             get_artwork_cache_path(tid, old_mtime_ns).unlink(missing_ok=True)
+        if new_mtime_ns and (has_explicit_art or should_inherit):
+            get_artwork_cache_path(tid, new_mtime_ns).unlink(missing_ok=True)
 
         # When explicit new artwork is saved on any track of a non-single album, sync full-res art to all siblings!
         if propagate_album_art and has_explicit_art and not is_single_album(new_album):
@@ -1464,6 +1708,29 @@ class LibraryIndex:
             finally:
                 if new_art_file and should_unlink:
                     new_art_file.unlink(missing_ok=True)
+
+        # Sync tag + artwork edits to any paired lossless/Spotify-native counterpart file
+        if sync_paired and partner_id and partner_id != tid:
+            partner_row = self.get_track(partner_id)
+            if partner_row and Path(partner_row["path"]).exists():
+                partner_art_file: Path | None = None
+                partner_should_unlink = False
+                try:
+                    if has_explicit_art:
+                        saved_row = self.get_track(tid) or updated
+                        partner_art_file, partner_should_unlink = extract_full_artwork_temp(saved_row["path"])
+                    self.update_track(
+                        partner_id,
+                        tags=tags,
+                        artwork_path=partner_art_file if partner_art_file else None,
+                        propagate_album_art=False,
+                        sync_paired=False,
+                    )
+                except Exception as exc:
+                    safe_log(f"[LocalVault] Failed syncing paired track {partner_id}: {exc}")
+                finally:
+                    if partner_art_file and partner_should_unlink:
+                        partner_art_file.unlink(missing_ok=True)
 
         return self.get_track(tid) or updated
 
@@ -1608,6 +1875,7 @@ class LibraryIndex:
                     self.update_track(
                         t["id"],
                         tags={"artist": new_artist, "album_artist": new_aa},
+                        sync_paired=False,
                     )
                     updated += 1
                 except Exception as exc:
@@ -1629,17 +1897,71 @@ class LibraryIndex:
             "artist_aliases": saved_aliases,
         }
 
-    def convert_track(self, track_id: str, target_format: str, keep_original: bool = True) -> dict[str, Any]:
+    def _resolve_spotify_ready_output_dir(
+        self,
+        track: dict[str, Any],
+        cfg: dict[str, Any],
+        custom_output_dir: str | None = None,
+        ext: str = ".m4a",
+    ) -> tuple[Path, str]:
+        """Resolve `(<spotify_ready_dir or download_dir>/<Artist>/<Album>/, clamped_stem)`."""
+        raw_base = (custom_output_dir or "").strip() or (cfg.get("spotify_ready_dir") or "").strip() or (cfg.get("download_dir") or str(DEFAULT_DOWNLOAD_DIR))
+        base = Path(raw_base).expanduser()
+        aliases = cfg.get("artist_aliases") or {}
+        artist_name = extract_primary_artist(
+            track.get("artist", ""), track.get("album_artist", ""), aliases
+        ) or "Unknown Artist"
+        album_raw = (track.get("album") or "").strip()
+        album_dir = "Singles" if is_single_album(album_raw) else album_raw
+        clean_ext = ext if ext.startswith(".") else f".{ext}"
+        a_seg, alb_seg, fname = _clamp_organize_path(
+            base,
+            sanitize_filename(artist_name, max_len=64),
+            sanitize_filename(album_dir, max_len=64),
+            "",
+            sanitize_filename(Path(track["path"]).stem, max_len=120),
+            clean_ext,
+        )
+        return base / a_seg / alb_seg, Path(fname).stem
+
+    def convert_track(
+        self,
+        track_id: str,
+        target_format: str,
+        keep_original: bool = True,
+        *,
+        output_dir: str | Path | None = None,
+        use_spotify_ready_dir: bool = True,
+        normalize_lufs: bool = False,
+    ) -> dict[str, Any]:
         track = self.get_track(track_id)
         if not track:
             raise FileNotFoundError("Track not found")
-        new_path = convert_audio_file(track["path"], target_format, keep_original=keep_original)
+        fmt = (target_format or "m4a").lower().lstrip(".")
+        cfg = load_config()
+        resolved_out: Path | None = None
+        target_stem: str | None = None
+        if output_dir is not None and str(output_dir).strip():
+            resolved_out = Path(output_dir).expanduser()
+        elif use_spotify_ready_dir and keep_original and fmt in {"m4a", "mp3"}:
+            resolved_out, target_stem = self._resolve_spotify_ready_output_dir(track, cfg, ext=f".{fmt}")
+
+        new_path = convert_audio_file(
+            track["path"],
+            fmt,
+            keep_original=keep_original,
+            output_dir=resolved_out,
+            target_stem=target_stem,
+            normalize_lufs=normalize_lufs,
+        )
         if not keep_original:
             with self._lock, self._connect() as conn:
                 conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
                 conn.commit()
                 self._invalidate_cache()
         indexed = self.index_single_file(new_path)
+        if indexed and indexed.get("id"):
+            self.sync_track_to_album_artwork(indexed["id"])
         return indexed or {"path": str(new_path)}
 
     def organize_tracks(self, base_dir: str, track_ids: list[str] | None = None) -> dict[str, Any]:
@@ -1737,12 +2059,12 @@ class LibraryIndex:
                 if is_same_file:
                     # Two-step rename ensures NTFS/APFS updates filename casing reliably
                     tmp_path = src.with_name(f".lv_case_{uuid.uuid4().hex[:8]}{src.suffix}")
-                    os.replace(str(src), str(tmp_path))
+                    atomic_replace(src, tmp_path)
                     try:
                         shutil.move(str(tmp_path), str(dst))
                     except Exception:
                         if tmp_path.exists() and not src.exists():
-                            os.replace(str(tmp_path), str(src))
+                            atomic_replace(tmp_path, src)
                         raise
                 else:
                     try:

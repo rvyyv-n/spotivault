@@ -21,9 +21,17 @@ from urllib.parse import parse_qs, unquote, urlparse
 # Ensure sibling modules import cleanly regardless of CWD
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import CONFIG_DIR, load_config, save_config
+from config import CONFIG_DIR, get_spotify_sync_status, load_config, save_config
 from library_index import LibraryIndex
+from lyrics import (
+    enrich_lyrics_payload,
+    fetch_lyrics_multi_source,
+    get_or_fetch_track_lyrics,
+    read_sidecar_lyrics,
+    save_sidecar_lyrics,
+)
 from media_engine import (
+    ConversionManager,
     DownloadManager,
     cleanup_stale_staging,
     delete_staging_batch,
@@ -31,10 +39,13 @@ from media_engine import (
     get_artist_portrait_path,
     get_preview_audio_path,
     get_staged_artwork,
+    inspect_audio_technical,
     probe_url,
     save_artist_portrait,
+    search_music_sources,
     stage_uploaded_audio,
 )
+from qr_transfer import TransferManager
 from metadata_ai import (
     analyze_tracks,
     prune_metadata_cache,
@@ -174,6 +185,12 @@ DOWNLOADS = DownloadManager(
     ai_tagger=_ai_tag_download_job,
     max_workers=2,
 )
+CONVERSIONS = ConversionManager(
+    convert_fn=INDEX.convert_track,
+    get_track_fn=INDEX.get_track,
+    max_workers=1,
+)
+TRANSFERS = TransferManager(default_ttl_seconds=300)
 TOOL_VERSIONS = detect_tool_versions()
 PLAYBACK_LOGS: list[dict[str, Any]] = []
 _LOG_LOCK = threading.Lock()
@@ -283,6 +300,99 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "config": load_config()})
                 return
 
+            if path == "/api/spotify-sync":
+                cfg = load_config()
+                self._send_json({"ok": True, **get_spotify_sync_status(cfg)})
+                return
+
+            if path == "/api/convert/jobs":
+                self._send_json({"ok": True, "jobs": CONVERSIONS.list_jobs()})
+                return
+
+            if path == "/api/lyrics/lookup":
+                title = (query.get("title", [""])[0] or "").strip()
+                artist = (query.get("artist", [""])[0] or "").strip()
+                album = (query.get("album", [""])[0] or "").strip()
+                try:
+                    duration = float(query.get("duration", ["0"])[0] or 0)
+                except ValueError:
+                    duration = 0.0
+                auto_fetch = query.get("auto_fetch", ["1"])[0] != "0"
+                force_refetch = query.get("force", ["0"])[0] == "1"
+                save_fetched = query.get("save", ["0"])[0] == "1"
+
+                # Fast-match against indexed local library so background pre-warm reads/writes local .lrc sidecars
+                track_obj: dict[str, Any] = {"title": title, "artist": artist, "album": album, "duration": duration}
+                matched_id: str | None = None
+                if title:
+                    try:
+                        cfg = load_config()
+                        snap = INDEX.get_library_snapshot(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
+                        t_low = title.strip().lower()
+                        a_low = artist.strip().lower()
+                        for tr in snap.get("tracks") or []:
+                            tr_t = str(tr.get("title") or "").strip().lower()
+                            if tr_t != t_low:
+                                continue
+                            tr_a = str(tr.get("artist") or "").strip().lower()
+                            if a_low and tr_a and a_low not in tr_a and tr_a not in a_low:
+                                continue
+                            tr_d = float(tr.get("duration") or 0)
+                            if duration > 0 and tr_d > 0 and abs(tr_d - duration) > 8.0:
+                                continue
+                            track_obj = tr
+                            matched_id = str(tr.get("id") or "")
+                            break
+                    except Exception:
+                        pass
+
+                info = get_or_fetch_track_lyrics(
+                    track_obj,
+                    auto_fetch=auto_fetch,
+                    save_fetched=save_fetched and bool(track_obj.get("path")),
+                    force_refetch=force_refetch,
+                )
+                self._send_json({"ok": True, **({"track_id": matched_id} if matched_id else {}), **info})
+                return
+
+            if path.startswith("/api/tracks/") and path.endswith("/lyrics"):
+                track_id = unquote(path[len("/api/tracks/") : -len("/lyrics")])
+                track = INDEX.get_track(track_id)
+                if not track:
+                    self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
+                    return
+                auto_fetch = query.get("auto_fetch", ["0"])[0] == "1"
+                force_refetch = query.get("force", ["0"])[0] == "1"
+                info = get_or_fetch_track_lyrics(
+                    track,
+                    auto_fetch=auto_fetch,
+                    save_fetched=True,
+                    force_refetch=force_refetch,
+                )
+                self._send_json({"ok": True, "track_id": track_id, **info})
+                return
+
+            if path.startswith("/api/tracks/") and path.endswith("/inspect"):
+                track_id = unquote(path[len("/api/tracks/") : -len("/inspect")])
+                track = INDEX.get_track(track_id)
+                if not track:
+                    self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
+                    return
+                tech = inspect_audio_technical(track["path"])
+                lrc = read_sidecar_lyrics(track["path"])
+                partner_id = INDEX._find_pair_partner_id(track_id)
+                partner = INDEX.get_track(partner_id) if partner_id else None
+                self._send_json(
+                    {
+                        "ok": True,
+                        "track": track,
+                        "technical": tech,
+                        "lyrics": {"has_sidecar": lrc["has_sidecar"], "sidecar_path": lrc["sidecar_path"]},
+                        "paired_track": partner,
+                    }
+                )
+                return
+
             if path == "/api/storage":
                 cfg = load_config()
                 stats = INDEX.get_storage_stats(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
@@ -301,6 +411,15 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
 
             if path == "/api/debug/playback":
                 self._send_json({"ok": True, "events": PLAYBACK_LOGS[-30:]})
+                return
+
+            if path == "/api/search":
+                q = (query.get("q", [""])[0] or "").strip()
+                sources = (query.get("sources", ["all"])[0] or "all").strip()
+                limit = min(20, max(1, int(query.get("limit", ["14"])[0] or 14)))
+                cfg = load_config()
+                res = search_music_sources(q, sources=sources, limit=limit, cfg=cfg)
+                self._send_json({"ok": True, **res})
                 return
 
             if path == "/api/artwork/search":
@@ -607,6 +726,17 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "path": picked})
                 return
 
+            if path == "/api/search":
+                q = str(body.get("query") or body.get("q") or "").strip()
+                sources = str(body.get("sources") or "all").strip()
+                limit = min(20, max(1, int(body.get("limit") or 14)))
+                if not q:
+                    raise ValueError("Search query is required")
+                cfg = load_config()
+                res = search_music_sources(q, sources=sources, limit=limit, cfg=cfg)
+                self._send_json({"ok": True, **res})
+                return
+
             if path == "/api/probe":
                 cfg = load_config()
                 url = body.get("url", "")
@@ -856,11 +986,114 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if path == "/api/transfer/create":
+                track_ids = body.get("track_ids") or []
+                label = str(body.get("label") or "").strip()
+                ttl = body.get("ttl_seconds")
+                tracks = [INDEX.get_track(str(tid)) for tid in track_ids if tid]
+                tracks = [t for t in tracks if t]
+                if not tracks:
+                    raise ValueError("No matching tracks found for transfer")
+                session = TRANSFERS.create_transfer(tracks, label=label, ttl_seconds=ttl)
+                self._send_json({"ok": True, **session})
+                return
+
+            if path == "/api/tracks/reorder":
+                raw_items = body.get("items") or []
+                if not isinstance(raw_items, list) or not raw_items:
+                    raise ValueError("items list required")
+                edits = []
+                for it in raw_items:
+                    if not isinstance(it, dict):
+                        raise ValueError("Each reorder item must be an object")
+                    tid = str(it.get("id") or "").strip()
+                    if not tid:
+                        continue
+                    tags: dict[str, Any] = {}
+                    if "track_number" in it:
+                        tags["track_number"] = int(it["track_number"] or 0)
+                    if "disc_number" in it and it["disc_number"] is not None:
+                        tags["disc_number"] = int(it["disc_number"] or 1)
+                    edits.append({"id": tid, "tags": tags})
+                res = INDEX.apply_metadata_edits(edits)
+                self._send_json({"ok": True, **res})
+                return
+
+            if path.startswith("/api/tracks/") and path.endswith("/lyrics/fetch"):
+                track_id = unquote(path[len("/api/tracks/") : -len("/lyrics/fetch")])
+                track = INDEX.get_track(track_id)
+                if not track:
+                    self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
+                    return
+                res = fetch_lyrics_multi_source(
+                    title=str(body.get("title") or track.get("title") or ""),
+                    artist=str(body.get("artist") or track.get("artist") or ""),
+                    album=str(body.get("album") or track.get("album") or ""),
+                    duration=float(track.get("duration") or 0),
+                )
+                saved_info = None
+                if res.get("found") and bool(body.get("save", False)):
+                    text_to_save = res.get("synced_lyrics") or res.get("plain_lyrics") or ""
+                    if text_to_save:
+                        saved_info = save_sidecar_lyrics(track["path"], text_to_save)
+                self._send_json({"ok": True, **enrich_lyrics_payload(res), "sidecar": saved_info})
+                return
+
+            if path.startswith("/api/tracks/") and path.endswith("/lyrics"):
+                track_id = unquote(path[len("/api/tracks/") : -len("/lyrics")])
+                track = INDEX.get_track(track_id)
+                if not track:
+                    self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
+                    return
+                lrc_text = str(body.get("lyrics") or "")
+                del_empty = bool(body.get("delete_if_empty", False))
+                saved = save_sidecar_lyrics(track["path"], lrc_text, delete_if_empty=del_empty)
+                self._send_json({"ok": True, **enrich_lyrics_payload(saved)})
+                return
+
+            if path == "/api/convert/batch":
+                cfg = load_config()
+                track_ids = body.get("track_ids") or []
+                target_fmt = body.get("format") or body.get("target_format") or "m4a"
+                keep_orig = bool(body.get("keep_original", True))
+                out_dir = body.get("output_dir") or None
+                use_ready = bool(body.get("use_spotify_ready_dir", True))
+                norm_lufs = bool(body.get("normalize_lufs", cfg.get("normalize_lufs", False)))
+                label = str(body.get("label") or "").strip()
+                job = CONVERSIONS.enqueue(
+                    track_ids,
+                    target_fmt,
+                    keep_original=keep_orig,
+                    output_dir=out_dir,
+                    use_spotify_ready_dir=use_ready,
+                    normalize_lufs=norm_lufs,
+                    label=label,
+                )
+                self._send_json({"ok": True, "job": job.to_dict()})
+                return
+
+            if path.startswith("/api/convert/jobs/") and path.endswith("/cancel"):
+                job_id = unquote(path[len("/api/convert/jobs/") : -len("/cancel")])
+                ok = CONVERSIONS.cancel(job_id)
+                self._send_json({"ok": ok})
+                return
+
             if path.startswith("/api/tracks/") and path.endswith("/convert"):
+                cfg = load_config()
                 track_id = unquote(path[len("/api/tracks/") : -len("/convert")])
                 target_fmt = body.get("format") or "m4a"
                 keep_orig = bool(body.get("keep_original", True))
-                res = INDEX.convert_track(track_id, target_fmt, keep_original=keep_orig)
+                out_dir = body.get("output_dir") or None
+                use_ready = bool(body.get("use_spotify_ready_dir", True))
+                norm_lufs = bool(body.get("normalize_lufs", cfg.get("normalize_lufs", False)))
+                res = INDEX.convert_track(
+                    track_id,
+                    target_fmt,
+                    keep_original=keep_orig,
+                    output_dir=out_dir,
+                    use_spotify_ready_dir=use_ready,
+                    normalize_lufs=norm_lufs,
+                )
                 self._send_json({"ok": True, "track": res})
                 return
 
@@ -902,6 +1135,18 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/import/stage/"):
                 batch_id = unquote(path[len("/api/import/stage/"):]).strip()
                 ok = delete_staging_batch(batch_id)
+                self._send_json({"ok": ok})
+                return
+
+            if path.startswith("/api/transfer/"):
+                token = unquote(path[len("/api/transfer/"):]).strip()
+                ok = TRANSFERS.close_transfer(token)
+                self._send_json({"ok": ok})
+                return
+
+            if path.startswith("/api/convert/jobs/"):
+                job_id = unquote(path[len("/api/convert/jobs/"):])
+                ok = CONVERSIONS.remove(job_id)
                 self._send_json({"ok": ok})
                 return
 
@@ -1038,6 +1283,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         server.serve_forever()
     finally:
+        TRANSFERS.close_all()
         watcher_stop.set()
         server.server_close()
         safe_log("[LocalVault] Shutdown complete.", lock=_LOG_LOCK)

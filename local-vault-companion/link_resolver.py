@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from platform_utils import get_shared_ssl_context
+
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -131,9 +133,7 @@ def parse_match_uri(url: str) -> dict[str, Any] | None:
 
 
 def _ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-    return ctx
+    return get_shared_ssl_context()
 
 
 def _http_get_text(

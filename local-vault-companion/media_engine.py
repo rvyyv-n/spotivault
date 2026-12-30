@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -31,7 +32,9 @@ from link_resolver import (
 )
 from platform_utils import (
     IS_WINDOWS,
+    atomic_replace,
     decode_process_bytes,
+    get_shared_ssl_context,
     normalize_path,
     path_key,
     popen_cmd,
@@ -455,6 +458,173 @@ def _yt_dlp_search_entries(search_spec: str, cookie_args: list[str] | None = Non
         return []
     data = json.loads(stdout_txt)
     return [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+
+
+def _search_catalog_itunes(query: str, limit: int = 6) -> list[dict[str, Any]]:
+    """Search Apple Music / iTunes catalog for official tracks & albums (stdlib HTTP, no API key)."""
+    out: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for entity, kind, lim in (("album", "album", max(2, limit // 2)), ("song", "track", limit)):
+        url = (
+            "https://itunes.apple.com/search?"
+            + urllib.parse.urlencode({"term": query, "media": "music", "entity": entity, "limit": str(lim)})
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SpotiVault/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        for item in data.get("results") or []:
+            if kind == "album":
+                target_url = str(item.get("collectionViewUrl") or "").strip()
+                title = str(item.get("collectionName") or "").strip()
+                album_name = title
+                dur = 0.0
+                track_count = int(item.get("trackCount") or 0)
+            else:
+                target_url = str(item.get("trackViewUrl") or "").strip()
+                title = str(item.get("trackName") or "").strip()
+                album_name = str(item.get("collectionName") or "").strip()
+                dur = round(float(item.get("trackTimeMillis") or 0) / 1000.0, 1)
+                track_count = 1
+            if not target_url or not title or target_url in seen_urls:
+                continue
+            seen_urls.add(target_url)
+            art = str(item.get("artworkUrl100") or item.get("artworkUrl60") or "").strip()
+            if art:
+                art = re.sub(r"\d+x\d+(?:bb)?", "300x300bb", art)
+            rel_date = str(item.get("releaseDate") or "")
+            year_m = re.match(r"(\d{4})", rel_date)
+            out.append(
+                {
+                    "id": f"cat-{hashlib.sha1(target_url.encode('utf-8')).hexdigest()[:10]}",
+                    "source": "catalog",
+                    "source_label": "Apple Music Catalog",
+                    "kind": kind,
+                    "title": title,
+                    "artist": str(item.get("artistName") or "Unknown Artist").strip(),
+                    "album": album_name,
+                    "year": year_m.group(1) if year_m else "",
+                    "duration": dur,
+                    "track_count": track_count,
+                    "thumbnail": art or None,
+                    "url": target_url,
+                }
+            )
+    return out[:limit]
+
+
+def _normalize_ytdlp_search_entry(entry: dict[str, Any], source: str) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    vid = str(entry.get("id") or "").strip()
+    if source == "youtube":
+        if not raw_url.startswith("http") and vid:
+            raw_url = f"https://www.youtube.com/watch?v={vid}"
+        source_label = "YouTube"
+    else:
+        source_label = "SoundCloud"
+    if not raw_url.startswith("http"):
+        return None
+    title = str(entry.get("title") or "").strip()
+    if not title:
+        return None
+    artist = str(entry.get("artist") or entry.get("uploader") or entry.get("channel") or "").strip()
+    thumb = str(entry.get("thumbnail") or "").strip()
+    if not thumb and isinstance(entry.get("thumbnails"), list) and entry["thumbnails"]:
+        thumb = str(entry["thumbnails"][-1].get("url") or "").strip()
+    if not thumb and source == "youtube" and vid:
+        thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    return {
+        "id": f"{source[:2]}-{hashlib.sha1(raw_url.encode('utf-8')).hexdigest()[:10]}",
+        "source": source,
+        "source_label": source_label,
+        "kind": "track",
+        "title": title,
+        "artist": artist or "Unknown Artist",
+        "album": "",
+        "year": "",
+        "duration": float(entry.get("duration") or 0),
+        "track_count": 1,
+        "thumbnail": thumb or None,
+        "url": raw_url,
+    }
+
+
+def search_music_sources(
+    query: str,
+    *,
+    sources: str = "all",
+    limit: int = 12,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Search YouTube, SoundCloud, and Apple Music catalog metadata inline for Add Music."""
+    q = (query or "").strip()
+    if not q:
+        return {"query": "", "results": [], "counts": {"catalog": 0, "youtube": 0, "soundcloud": 0}}
+
+    src_mode = (sources or "all").strip().lower()
+    cookie_args = build_yt_dlp_cookie_args(cfg)
+    want_catalog = src_mode in {"all", "catalog"}
+    want_yt = src_mode in {"all", "youtube"}
+    want_sc = src_mode in {"all", "soundcloud"}
+
+    cat_items: list[dict[str, Any]] = []
+    yt_items: list[dict[str, Any]] = []
+    sc_items: list[dict[str, Any]] = []
+
+    def _run_cat() -> list[dict[str, Any]]:
+        return _search_catalog_itunes(q, limit=min(6, limit))
+
+    def _run_yt() -> list[dict[str, Any]]:
+        entries = _yt_dlp_search_entries(f"ytsearch{min(6, limit)}:{q}", cookie_args=cookie_args)
+        return [x for x in (_normalize_ytdlp_search_entry(e, "youtube") for e in entries) if x]
+
+    def _run_sc() -> list[dict[str, Any]]:
+        entries = _yt_dlp_search_entries(f"scsearch{min(4, limit)}:{q}")
+        return [x for x in (_normalize_ytdlp_search_entry(e, "soundcloud") for e in entries) if x]
+
+    futures: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        if want_catalog:
+            futures["catalog"] = pool.submit(_run_cat)
+        if want_yt:
+            futures["youtube"] = pool.submit(_run_yt)
+        if want_sc:
+            futures["soundcloud"] = pool.submit(_run_sc)
+
+        for key, fut in futures.items():
+            try:
+                res = fut.result(timeout=26)
+            except Exception:
+                res = []
+            if key == "catalog":
+                cat_items = res
+            elif key == "youtube":
+                yt_items = res
+            elif key == "soundcloud":
+                sc_items = res
+
+    combined: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for bucket in (cat_items, yt_items, sc_items):
+        for item in bucket:
+            u = item.get("url") or ""
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                combined.append(item)
+
+    return {
+        "query": q,
+        "results": combined[:limit],
+        "counts": {
+            "catalog": len(cat_items),
+            "youtube": len(yt_items),
+            "soundcloud": len(sc_items),
+        },
+    }
 
 
 def _probe_streaming_service_url(url: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -887,6 +1057,111 @@ def probe_audio_file(file_path: str | Path) -> dict[str, Any]:
     }
 
 
+def inspect_audio_technical(file_path: str | Path) -> dict[str, Any]:
+    """Run on-demand ffprobe inspection for Track Technical Inspector (bit depth, codec, cover dims)."""
+    path = Path(file_path)
+    out: dict[str, Any] = {
+        "exists": path.is_file(),
+        "bit_depth": 0,
+        "sample_fmt": "",
+        "codec_long_name": "",
+        "container": path.suffix.lstrip(".").upper(),
+        "artwork_width": 0,
+        "artwork_height": 0,
+        "artwork_codec": "",
+    }
+    if not path.is_file():
+        return out
+    cmd = [
+        FFPROBE_BIN,
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    try:
+        proc = run_cmd(cmd, capture_output=True, timeout=15)
+        data = json.loads(decode_process_bytes(proc.stdout) or "{}")
+    except Exception:
+        data = {}
+
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
+
+    out["container"] = str(fmt.get("format_long_name") or fmt.get("format_name") or out["container"])
+    out["codec_long_name"] = str(audio_stream.get("codec_long_name") or audio_stream.get("codec_name") or "")
+    out["sample_fmt"] = str(audio_stream.get("sample_fmt") or "")
+    raw_bits = int(audio_stream.get("bits_per_raw_sample") or audio_stream.get("bits_per_sample") or 0)
+    if not raw_bits and out["sample_fmt"]:
+        m_bits = re.search(r"(\d+)", out["sample_fmt"])
+        if m_bits:
+            raw_bits = int(m_bits.group(1))
+    out["bit_depth"] = raw_bits
+
+    if video_stream:
+        out["artwork_width"] = int(video_stream.get("width") or 0)
+        out["artwork_height"] = int(video_stream.get("height") or 0)
+        out["artwork_codec"] = str(video_stream.get("codec_name") or "").upper()
+    else:
+        custom_art = get_custom_artwork_path(path)
+        if custom_art.is_file():
+            dims = _read_jpeg_dimensions(custom_art)
+            if dims:
+                out["artwork_width"], out["artwork_height"] = dims
+                out["artwork_codec"] = "JPEG (Sidecar)"
+    return out
+
+
+def _normalize_audio_lufs_in_place(file_path: Path) -> None:
+    """Apply EBU R128 -14 LUFS loudness normalization while preserving sample rate & cover art."""
+    ext = file_path.suffix.lower().lstrip(".")
+    info = probe_audio_file(file_path)
+    tech = inspect_audio_technical(file_path)
+    src_sr = int(info.get("sample_rate") or 0) or 44100
+    bit_depth = int(tech.get("bit_depth") or 16)
+    has_art = bool(info.get("has_artwork")) and ext in {"m4a", "mp3", "flac"}
+
+    tmp_out = file_path.with_name(f".{file_path.stem}.lufs.{ext}")
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(file_path),
+        "-map",
+        "0:a",
+    ]
+    if has_art:
+        cmd += ["-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+    else:
+        cmd += ["-vn"]
+    cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", str(src_sr)]
+    if ext == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
+    elif ext in {"m4a", "mp4"}:
+        cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
+    elif ext == "wav":
+        wav_codec = "pcm_s24le" if bit_depth >= 24 else "pcm_s16le"
+        cmd += ["-c:a", wav_codec]
+    elif ext == "flac":
+        cmd += ["-c:a", "flac", "-compression_level", "5"]
+    cmd += ["-map_metadata", "0", str(tmp_out)]
+    try:
+        proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            atomic_replace(tmp_out, file_path)
+        else:
+            tmp_out.unlink(missing_ok=True)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+
+
 def get_custom_artwork_path(file_path: str | Path) -> Path:
     """Sidecar artwork cache path for formats without attached_pic support (e.g. WAV/AIFF)."""
     key = hashlib.sha1(path_key(file_path, resolve=True).encode("utf-8")).hexdigest()[:24]
@@ -925,7 +1200,7 @@ def save_artist_portrait(
         dest = get_artist_portrait_path(artist_name)
         tmp = dest.with_suffix(".tmp.jpg")
         shutil.copy2(art_file, tmp)
-        os.replace(tmp, dest)
+        atomic_replace(tmp, dest)
         return dest
     finally:
         art_file.unlink(missing_ok=True)
@@ -1013,7 +1288,7 @@ def compact_jpeg_image(
         if proc.returncode == 0 and tmp.exists():
             after_size = tmp.stat().st_size
             if 0 < after_size < before_size:
-                os.replace(tmp, path)
+                atomic_replace(tmp, path)
                 return before_size - after_size
         tmp.unlink(missing_ok=True)
         return 0
@@ -1098,7 +1373,7 @@ def extract_embedded_artwork(file_path: str | Path, track_id: str, mtime_ns: int
     ]
     proc = run_cmd(cmd, capture_output=True, timeout=15)
     if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
-        os.replace(tmp_path, cache_path)
+        atomic_replace(tmp_path, cache_path)
         return cache_path
 
     tmp_path.unlink(missing_ok=True)
@@ -1112,9 +1387,7 @@ def extract_embedded_artwork(file_path: str | Path, track_id: str, mtime_ns: int
 
 
 def _download_image_bytes(url: str) -> bytes | None:
-    import ssl
-    ctx = ssl.create_default_context()
-    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    ctx = get_shared_ssl_context()
     parsed = urllib.parse.urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     headers = {
@@ -1347,7 +1620,7 @@ def _write_wav_id3v2_metadata(path: Path, tags: dict[str, Any], art_file: Path |
             dst_f.seek(4)
             dst_f.write(struct.pack("<I", final_size - 8))
 
-        os.replace(tmp_out, path)
+        atomic_replace(tmp_out, path)
         # Clean up any old Local Vault sidecar cover now that real APIC is embedded inside the WAV
         if jpeg_bytes:
             get_custom_artwork_path(path).unlink(missing_ok=True)
@@ -1426,7 +1699,7 @@ def write_track_metadata(
         if proc.returncode != 0 or not tmp_out.exists():
             raise RuntimeError(f"Metadata update failed: {proc.stderr.strip()}")
 
-        os.replace(tmp_out, path)
+        atomic_replace(tmp_out, path)
 
         # Persist custom square cover art for formats without embedded pic support (e.g. WAV/AIFF)
         custom_art = get_custom_artwork_path(path)
@@ -1447,8 +1720,17 @@ def convert_audio_file(
     file_path: str | Path,
     target_format: str,
     keep_original: bool = True,
+    *,
+    output_dir: str | Path | None = None,
+    target_stem: str | None = None,
+    normalize_lufs: bool = False,
 ) -> Path:
-    """Convert an existing local audio file to m4a, mp3, wav, or flac preserving tags & artwork."""
+    """Convert an existing local audio file to m4a, mp3, wav, or flac preserving tags & artwork.
+
+    When `output_dir` is given, writes the converted file into that folder without overwriting
+    an existing file (leaving archival originals untouched in their source folder). When
+    `normalize_lufs` is True, applies EBU R128 loudness normalization (`-14 LUFS`, `-1.5 dBTP`).
+    """
     src = Path(file_path)
     if not src.exists():
         raise FileNotFoundError(f"File not found: {src}")
@@ -1457,11 +1739,23 @@ def convert_audio_file(
     if fmt not in {"m4a", "mp3", "wav", "flac"}:
         raise ValueError(f"Unsupported target format: {target_format}")
 
-    dst = src.with_suffix(f".{fmt}")
-    if dst == src:
-        return src
-    if dst.exists():
-        dst = src.with_name(f"{src.stem} ({fmt.upper()}).{fmt}")
+    stem = (target_stem or src.stem).strip() or src.stem
+    if output_dir is not None:
+        out_dir = Path(output_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst = out_dir / f"{stem}.{fmt}"
+        if dst.exists() and dst.resolve() == src.resolve():
+            return src
+        if dst.exists():
+            dst = _unique_dest_path(out_dir, f"{stem} ({fmt.upper()})", f".{fmt}")
+        tmp_dst = out_dir / f".lvtmp.{uuid.uuid4().hex[:8]}.{fmt}"
+    else:
+        dst = src.with_suffix(f".{fmt}")
+        if dst == src:
+            return src
+        if dst.exists():
+            dst = src.with_name(f"{src.stem} ({fmt.upper()}).{fmt}")
+        tmp_dst = dst
 
     # Probe whether src has attached artwork or a Local Vault custom cover (for WAV/AIFF)
     info = probe_audio_file(src)
@@ -1478,20 +1772,33 @@ def convert_audio_file(
     else:
         cmd += ["-map", "0:a", "-vn"]
 
+    if normalize_lufs:
+        src_sr = int(info.get("sample_rate") or 0) or 44100
+        cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", str(src_sr)]
+
     if fmt == "mp3":
         cmd += ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
     elif fmt == "m4a":
         cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]
     elif fmt == "wav":
-        cmd += ["-c:a", "pcm_s16le"]
+        tech = inspect_audio_technical(src) if normalize_lufs else {}
+        wav_codec = "pcm_s24le" if int(tech.get("bit_depth") or 16) >= 24 else "pcm_s16le"
+        cmd += ["-c:a", wav_codec]
     elif fmt == "flac":
         cmd += ["-c:a", "flac", "-compression_level", "5"]
 
-    cmd += ["-map_metadata", "0", str(dst)]
-    proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
-    if proc.returncode != 0 or not dst.exists():
-        dst.unlink(missing_ok=True)
-        raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
+    cmd += ["-map_metadata", "0", str(tmp_dst)]
+    try:
+        proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+            raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
+        if tmp_dst != dst:
+            atomic_replace(tmp_dst, dst)
+    except Exception:
+        if tmp_dst != dst:
+            tmp_dst.unlink(missing_ok=True)
+        raise
 
     if not keep_original:
         src.unlink(missing_ok=True)
@@ -1542,7 +1849,7 @@ def get_preview_audio_path(file_path: str | Path, track_id: str, mtime_ns: int =
             if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
                 tmp.unlink(missing_ok=True)
                 return src
-            os.replace(tmp, cached)
+            atomic_replace(tmp, cached)
         except Exception:
             tmp.unlink(missing_ok=True)
             return src
@@ -1884,6 +2191,7 @@ class DownloadJob:
     organize_by_artist_album: bool = False
     embed_artwork: bool = True
     embed_metadata: bool = True
+    normalize_lufs: bool = False
     cookie_args: list[str] = field(default_factory=list, repr=False)
     status: str = "queued"  # queued, downloading, processing, tagging, completed, error, cancelled
     progress: float = 0.0
@@ -1980,6 +2288,7 @@ class DownloadManager:
             organize_by_artist_album=bool(payload.get("organize_by_artist_album", cfg.get("organize_by_artist_album", False))),
             embed_artwork=bool(payload.get("embed_artwork", cfg.get("embed_artwork", True))),
             embed_metadata=bool(payload.get("embed_metadata", cfg.get("embed_metadata", True))),
+            normalize_lufs=bool(payload.get("normalize_lufs", cfg.get("normalize_lufs", False))),
             cookie_args=build_yt_dlp_cookie_args(cfg),
         )
         with self._lock:
@@ -2326,6 +2635,12 @@ class DownloadManager:
 
                 shutil.move(str(downloaded_file), str(dest_path))
 
+                if job.normalize_lufs:
+                    job.status = "processing"
+                    job.progress = 89.0
+                    job.message = "Normalizing loudness (-14 LUFS)…"
+                    _normalize_audio_lufs_in_place(dest_path)
+
                 # Write crisp tags + square-cropped artwork
                 if job.embed_metadata or job.embed_artwork:
                     job.status = "tagging"
@@ -2372,3 +2687,233 @@ class DownloadManager:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 with self._lock:
                     self._prune_finished_jobs_locked()
+
+
+class ConversionJob:
+    """Async batch audio conversion job (e.g. FLAC album -> Spotify-ready M4A/MP3)."""
+
+    def __init__(
+        self,
+        track_ids: list[str],
+        target_format: str = "m4a",
+        *,
+        keep_original: bool = True,
+        output_dir: str | None = None,
+        use_spotify_ready_dir: bool = True,
+        normalize_lufs: bool = False,
+        label: str = "",
+    ) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.track_ids = [str(tid) for tid in track_ids if tid]
+        self.target_format = (target_format or "m4a").lower().lstrip(".")
+        self.keep_original = bool(keep_original)
+        self.output_dir = output_dir
+        self.use_spotify_ready_dir = bool(use_spotify_ready_dir)
+        self.normalize_lufs = bool(normalize_lufs)
+        self.label = label or f"Convert {len(self.track_ids)} track(s) to {self.target_format.upper()}"
+        self.status = "queued"  # queued | converting | completed | error | cancelled
+        self.total = len(self.track_ids)
+        self.completed = 0
+        self.failed = 0
+        self.skipped = 0
+        self.progress = 0.0
+        self.current_title = ""
+        self.message = "Queued…"
+        self.results: list[dict[str, Any]] = []
+        self.errors: list[dict[str, Any]] = []
+        self.created_at = time.time()
+        self.completed_at: float | None = None
+        self._cancelled = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "target_format": self.target_format,
+            "keep_original": self.keep_original,
+            "output_dir": self.output_dir,
+            "normalize_lufs": self.normalize_lufs,
+            "status": self.status,
+            "total": self.total,
+            "completed": self.completed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "progress": round(self.progress, 1),
+            "current_title": self.current_title,
+            "message": self.message,
+            "results": self.results[-50:],
+            "errors": self.errors[-25:],
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+        }
+
+
+class ConversionManager:
+    """Daemon-threaded asynchronous converter for albums and multi-track selections."""
+
+    MAX_HISTORY = 25
+
+    def __init__(
+        self,
+        convert_fn: Callable[..., dict[str, Any]],
+        get_track_fn: Callable[[str], dict[str, Any] | None],
+        max_workers: int = 1,
+    ) -> None:
+        self._convert_fn = convert_fn
+        self._get_track_fn = get_track_fn
+        self._lock = threading.Lock()
+        self._jobs: dict[str, ConversionJob] = {}
+        self._order: list[str] = []
+        self._sem = threading.Semaphore(max(1, max_workers))
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._jobs[jid].to_dict() for jid in reversed(self._order) if jid in self._jobs]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.to_dict() if job else None
+
+    def _prune_finished_locked(self) -> None:
+        finished = [
+            jid
+            for jid in self._order
+            if jid in self._jobs and self._jobs[jid].status in {"completed", "error", "cancelled"}
+        ]
+        if len(finished) <= self.MAX_HISTORY:
+            return
+        for jid in finished[: len(finished) - self.MAX_HISTORY]:
+            self._jobs.pop(jid, None)
+            if jid in self._order:
+                self._order.remove(jid)
+
+    def enqueue(
+        self,
+        track_ids: list[str],
+        target_format: str = "m4a",
+        *,
+        keep_original: bool = True,
+        output_dir: str | None = None,
+        use_spotify_ready_dir: bool = True,
+        normalize_lufs: bool = False,
+        label: str = "",
+    ) -> ConversionJob:
+        clean_ids = []
+        seen: set[str] = set()
+        for tid in track_ids or []:
+            s = str(tid or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_ids.append(s)
+        if not clean_ids:
+            raise ValueError("At least one track_id is required")
+        fmt = (target_format or "m4a").lower().lstrip(".")
+        if fmt not in {"m4a", "mp3", "wav", "flac"}:
+            raise ValueError(f"Unsupported target format: {target_format}")
+
+        job = ConversionJob(
+            clean_ids,
+            fmt,
+            keep_original=keep_original,
+            output_dir=output_dir,
+            use_spotify_ready_dir=use_spotify_ready_dir,
+            normalize_lufs=normalize_lufs,
+            label=label,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+            self._prune_finished_locked()
+        threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
+        return job
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            if job.status in {"queued", "converting"}:
+                job.status = "cancelled"
+                job.message = "Cancelled"
+                job.completed_at = time.time()
+            return True
+
+    def remove(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            self._jobs.pop(job_id, None)
+            if job_id in self._order:
+                self._order.remove(job_id)
+            return True
+
+    def _run_job(self, job: ConversionJob) -> None:
+        with self._sem:
+            if job._cancelled:
+                return
+            job.status = "converting"
+            total = max(1, job.total)
+            try:
+                for idx, tid in enumerate(job.track_ids, start=1):
+                    if job._cancelled:
+                        job.status = "cancelled"
+                        job.message = f"Cancelled after {job.completed}/{total}"
+                        job.completed_at = time.time()
+                        return
+                    track = self._get_track_fn(tid)
+                    title = (track or {}).get("title") or tid
+                    job.current_title = title
+                    job.message = f"Converting {idx}/{total}: {title}"
+                    try:
+                        if track and (track.get("ext") or "").lower() == job.target_format:
+                            job.skipped += 1
+                        else:
+                            res = self._convert_fn(
+                                tid,
+                                job.target_format,
+                                keep_original=job.keep_original,
+                                output_dir=job.output_dir,
+                                use_spotify_ready_dir=job.use_spotify_ready_dir,
+                                normalize_lufs=job.normalize_lufs,
+                            )
+                            job.completed += 1
+                            job.results.append(
+                                {
+                                    "source_id": tid,
+                                    "id": res.get("id"),
+                                    "path": res.get("path"),
+                                    "title": res.get("title") or title,
+                                }
+                            )
+                    except Exception as exc:
+                        job.failed += 1
+                        job.errors.append({"id": tid, "title": title, "error": str(exc)})
+                    job.progress = (idx / total) * 100.0
+
+                if job._cancelled:
+                    job.status = "cancelled"
+                    job.completed_at = time.time()
+                    return
+
+                if job.failed > 0 and job.completed == 0 and job.skipped == 0:
+                    job.status = "error"
+                    job.message = f"Failed to convert {job.failed} track(s)"
+                else:
+                    job.status = "completed"
+                    parts = []
+                    if job.completed:
+                        parts.append(f"Converted {job.completed}")
+                    if job.skipped:
+                        parts.append(f"{job.skipped} already {job.target_format.upper()}")
+                    if job.failed:
+                        parts.append(f"{job.failed} failed")
+                    job.message = " · ".join(parts) or "Done"
+                job.progress = 100.0
+                job.completed_at = time.time()
+            finally:
+                with self._lock:
+                    self._prune_finished_locked()

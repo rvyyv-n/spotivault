@@ -151,13 +151,144 @@ function testQuickDropUpdateMemoization() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Verify Spicetify CustomApp manifest.json subfiles bundle cleanly in exact Spicetify order
+// ---------------------------------------------------------------------------
+function testSpicetifyModularBundle() {
+  const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const manifest = JSON.parse(fs.readFileSync(path.join(appDir, "manifest.json"), "utf8"));
+  assert.ok(Array.isArray(manifest.subfiles) && manifest.subfiles.length >= 4, "manifest.json must declare modular subfiles");
+
+  const fileNames = ["index.js", ...manifest.subfiles];
+  const parts = [];
+  const topDecls = new Map();
+  for (const fname of fileNames) {
+    const fullPath = path.join(appDir, fname);
+    assert.ok(fs.existsSync(fullPath), `Missing CustomApp subfile: ${fname}`);
+    const content = fs.readFileSync(fullPath, "utf8");
+    // Individual syntax check via vm.Script
+    new vm.Script(content, { filename: fname });
+    // Enforce zero duplicate top-level declarations (including hoisted functions) and no webpack (e,t,n) clashes
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/);
+      if (!m) continue;
+      const ident = m[1];
+      assert.ok(!["e", "t", "n"].includes(ident), `Webpack parameter collision "${ident}" in ${fname}:${i + 1}`);
+      assert.ok(!topDecls.has(ident), `Duplicate top-level declaration "${ident}" in ${fname}:${i + 1} (first in ${topDecls.get(ident)})`);
+      topDecls.set(ident, `${fname}:${i + 1}`);
+    }
+    parts.push(content);
+  }
+
+  for (const requiredSymbol of [
+    "render",
+    "LocalVaultApp",
+    "AddMusicView",
+    "PreviewMiniPlayer",
+    "TrackContextMenu",
+    "TagEditorModal",
+    "AiCleanupModal",
+    "ArtistPhotoModal",
+    "ArtistMergeModal",
+    "SettingsModal",
+    "QrTransferModal",
+    "LyricsModal",
+    "TrackInspectorModal",
+    "DuplicateResolverModal",
+    "ConfirmModal",
+    "LiveLyricsView",
+    "getTrackRowComponent",
+    "fetchAllSpotifyPages",
+    "api",
+    "notify",
+    "loadSpotifyLocalIndex",
+    "playInSpotifyContext",
+    "parseLocalVaultRoute",
+    "buildLocalVaultUrl",
+    "normKey",
+  ]) {
+    assert.ok(topDecls.has(requiredSymbol), `Missing required cross-file top-level symbol: ${requiredSymbol}`);
+  }
+
+  // Simulate Spicetify's exact RefreshApps webpack wrapper:
+  // index.js first, followed by each subfile separated by "\n", inside (e, t, n) => { "use strict"; ... }
+  const combined = parts.join("\n");
+  const wrapped = `(function(e, t, n) {\n"use strict";\nn.r(t), n.d(t, { default: () => render });\n${combined}\n})`;
+
+  const exported = {};
+  const webpackRequire = {
+    r: () => {},
+    d: (_target, defs) => {
+      for (const [k, getter] of Object.entries(defs)) {
+        Object.defineProperty(exported, k, { enumerable: true, get: getter });
+      }
+    },
+  };
+  const createdElements = [];
+  const sandbox = {
+    console,
+    URLSearchParams,
+    decodeURIComponent,
+    encodeURIComponent,
+    navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Spicetify: {
+      React: {
+        createElement(type, props, ...children) {
+          const el = { type, props, children };
+          createdElements.push(el);
+          return el;
+        },
+      },
+    },
+    window: null,
+  };
+  sandbox.window = sandbox;
+
+  const moduleFn = vm.runInNewContext(wrapped, sandbox, { filename: "spicetify-routes-local-vault.js" });
+  moduleFn({}, exported, webpackRequire);
+
+  assert.equal(typeof exported.default, "function", "Spicetify default export must resolve to render()");
+  assert.equal(sandbox.window.render, exported.default, "window.render must match default export");
+  const rootEl = exported.default();
+  assert.equal(typeof rootEl?.type, "function", "render() must return LocalVaultApp React element");
+  assert.equal(rootEl.type.name, "LocalVaultApp");
+
+  // Verify Bundle 2 URL vs plain-text search helper in add-music.js
+  const addSrc = fs.readFileSync(path.join(appDir, "add-music.js"), "utf8");
+  const urlHelperEnd = addSrc.indexOf("function AddMusicView(");
+  assert.ok(urlHelperEnd > 0, "Could not locate looksLikeMusicUrl helper in add-music.js");
+  const urlMod = { exports: {} };
+  vm.runInNewContext(`${addSrc.slice(0, urlHelperEnd)}\nmodule.exports = { looksLikeMusicUrl, SUPPORTED_MUSIC_URL_RE };`, { module: urlMod });
+  const { looksLikeMusicUrl, SUPPORTED_MUSIC_URL_RE } = urlMod.exports;
+  assert.equal(looksLikeMusicUrl("https://www.youtube.com/watch?v=abc123"), true);
+  assert.equal(looksLikeMusicUrl("open.spotify.com/track/123"), true);
+  assert.equal(looksLikeMusicUrl("Frank Ocean Blonde"), false);
+  assert.equal(looksLikeMusicUrl("not a url at all"), false);
+  assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://music.apple.com/us/album/blonde/1146195596"), true);
+  assert.equal(SUPPORTED_MUSIC_URL_RE.test("https://example.com/random"), false);
+
+  // Verify Pass 3 cleanup invariants: zero native confirm() calls and zero hashed Quick-Drop selectors
+  const codeNoComments = combined.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.ok(!/\bconfirm\s*\(/.test(codeNoComments), "Native browser confirm() popups must be replaced with ConfirmModal");
+  const qdSrc = fs.readFileSync(path.join(repoRoot, "spicetify-extensions/local-vault-quickdrop.js"), "utf8");
+  assert.ok(!qdSrc.includes("xWxKc65wzdsgLlhxW_rT"), "Fragile hashed Spotify CSS class must be removed from local-vault-quickdrop.js");
+  assert.ok(
+    !qdSrc.includes(".Root__right-sidebar, aside,"),
+    "Right-sidebar artist click fallback must not match bare <aside> (Spotify's Now Playing bar is an <aside>)"
+  );
+
+  console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
+}
+
+// ---------------------------------------------------------------------------
 // 2. Verify Local Vault URL route parser & builder round-trip (Back/Forward nav)
 // ---------------------------------------------------------------------------
 function testLocalVaultRoutes() {
-  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/index.js"), "utf8");
+  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/api-and-spotify.js"), "utf8");
   const startIdx = src.indexOf("function parseLocalVaultRoute(");
   const endIdx = src.indexOf("function armSpotifyImportRedirectGuard(");
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate route helpers in index.js");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate route helpers in api-and-spotify.js");
 
   const snippet = `${src.slice(startIdx, endIdx)}\nmodule.exports = { parseLocalVaultRoute, buildLocalVaultUrl };`;
   const mod = { exports: {} };
@@ -174,6 +305,7 @@ function testLocalVaultRoutes() {
     { input: { tab: "artists", selectedArtistId: "art99887766" }, url: "/local-vault/artist/art99887766" },
     { input: { tab: "folders" }, url: "/local-vault/folders" },
     { input: { tab: "download" }, url: "/local-vault/add" },
+    { input: { tab: "lyrics" }, url: "/local-vault/lyrics" },
   ];
 
   for (const c of cases) {
@@ -427,10 +559,15 @@ async function testQuickDropKeyboardAndMediaKeySkip() {
 // 5. Verify Unicode normKey, Windows backslash path helpers, and OS label helpers
 // ---------------------------------------------------------------------------
 function testUnicodeNormKeyAndWindowsPaths() {
-  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/index.js"), "utf8");
+  const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const manifest = JSON.parse(fs.readFileSync(path.join(appDir, "manifest.json"), "utf8"));
+  const src = fs.readFileSync(path.join(appDir, "api-and-spotify.js"), "utf8");
+  const allSrc = ["index.js", ...(manifest.subfiles || [])]
+    .map((f) => fs.readFileSync(path.join(appDir, f), "utf8"))
+    .join("\n");
   const startIdx = src.indexOf("function normKey(");
   const endIdx = src.indexOf("function stripExt(");
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate normKey/path helpers in index.js");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate normKey/path helpers in api-and-spotify.js");
 
   const snippet = `${src.slice(startIdx, endIdx)}\nmodule.exports = { normKey, detectClientOs, getOsLabels, normalizePathKey, pathsEqual, pathBasename, pathParentFolder };`;
   const mod = { exports: {} };
@@ -466,7 +603,7 @@ function testUnicodeNormKeyAndWindowsPaths() {
   assert.equal(getOsLabels("windows").trashNoun, "Recycle Bin");
   assert.equal(getOsLabels("macos").revealLabel, "Reveal in Finder");
   assert.equal(getOsLabels("linux").revealLabel, "Show in File Manager");
-  assert.ok(!src.includes("/Users/mujtabaabbas"), "Personal hardcoded macOS path must be removed from index.js");
+  assert.ok(!allSrc.includes("/Users/mujtabaabbas"), "Personal hardcoded macOS path must be removed from CustomApp files");
 
   console.log("PASS: Unicode normKey, Windows backslash/case path helpers, and OS labels verified");
 }
@@ -602,8 +739,30 @@ async function testQuickDropWindowsMediaKeyGating() {
   console.log("PASS: local-vault-quickdrop.js Windows/Linux media-key gating verified");
 }
 
+async function testSpotifyPaginationPast1000() {
+  const apiSrc = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/api-and-spotify.js"), "utf8");
+  const startIdx = apiSrc.indexOf("async function fetchAllSpotifyPages(");
+  const endIdx = apiSrc.indexOf("async function loadSpotifyLocalIndex(");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate fetchAllSpotifyPages in api-and-spotify.js");
+  const mod = { exports: {} };
+  vm.runInNewContext(`${apiSrc.slice(startIdx, endIdx)}\nmodule.exports = { fetchAllSpotifyPages };`, { module: mod });
+  const { fetchAllSpotifyPages } = mod.exports;
+
+  const totalItems = Array.from({ length: 1250 }, (_, i) => ({ uri: `spotify:local:a:b:t${i}:180` }));
+  let pageCalls = 0;
+  const fetched = await fetchAllSpotifyPages(async (offset, limit) => {
+    pageCalls++;
+    return { items: totalItems.slice(offset, offset + limit), totalLength: totalItems.length };
+  }, 500);
+  assert.equal(fetched.length, 1250, "Pagination must load all 1,250 tracks past the 1,000-track cap");
+  assert.equal(pageCalls, 3, "Expected 3 pages of 500 for 1,250 items");
+  console.log("PASS: Spotify library pagination loads 1,250+ tracks across multiple pages");
+}
+
 testQuickDropUpdateMemoization();
+testSpicetifyModularBundle();
 testLocalVaultRoutes();
 await testQuickDropKeyboardAndMediaKeySkip();
 testUnicodeNormKeyAndWindowsPaths();
 await testQuickDropWindowsMediaKeyGating();
+await testSpotifyPaginationPast1000();
