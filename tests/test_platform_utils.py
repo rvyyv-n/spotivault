@@ -58,6 +58,19 @@ class TestPlatformUtils(unittest.TestCase):
         theme = lv_platform.detect_os_theme()
         self.assertIn(theme, {"light", "dark"})
 
+        if sys.platform == "win32":
+            import winreg
+
+            fake_key = mock.MagicMock()
+            fake_key.__enter__.return_value = fake_key
+            with mock.patch.object(winreg, "OpenKey", return_value=fake_key):
+                with mock.patch.object(winreg, "QueryValueEx", return_value=(1, winreg.REG_DWORD)):
+                    self.assertEqual(lv_platform.detect_os_theme(), "light")
+                with mock.patch.object(winreg, "QueryValueEx", return_value=(0, winreg.REG_DWORD)):
+                    self.assertEqual(lv_platform.detect_os_theme(), "dark")
+                with mock.patch.object(winreg, "QueryValueEx", side_effect=FileNotFoundError()):
+                    self.assertEqual(lv_platform.detect_os_theme(), "light")
+
     def test_path_normalization_and_id_stability(self) -> None:
         song = self.root / "My Artist" / "Track.mp3"
         song.parent.mkdir(parents=True, exist_ok=True)

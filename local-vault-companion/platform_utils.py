@@ -922,6 +922,10 @@ def reveal_in_file_manager(path: str | Path) -> bool:
     return False
 
 
+_OS_THEME_CACHE_LOCK = threading.Lock()
+_OS_THEME_CACHE: tuple[float, str] | None = None
+
+
 def detect_os_theme() -> str:
     """Return the host OS app appearance ('light' or 'dark') using stdlib only."""
     if IS_WINDOWS:
@@ -934,9 +938,18 @@ def detect_os_theme() -> str:
             ) as key:
                 val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
                 return "light" if int(val) == 1 else "dark"
+        except FileNotFoundError:
+            return "light"
         except Exception:
             return "dark"
 
+    now = time.monotonic()
+    with _OS_THEME_CACHE_LOCK:
+        global _OS_THEME_CACHE
+        if _OS_THEME_CACHE is not None and now - _OS_THEME_CACHE[0] < 3.0:
+            return _OS_THEME_CACHE[1]
+
+    result = "dark"
     if IS_MACOS:
         try:
             proc = run_cmd(
@@ -945,11 +958,10 @@ def detect_os_theme() -> str:
                 text=True,
                 timeout=2,
             )
-            return "dark" if proc.returncode == 0 and "dark" in (proc.stdout or "").lower() else "light"
+            result = "dark" if proc.returncode == 0 and "dark" in (proc.stdout or "").lower() else "light"
         except Exception:
-            return "dark"
-
-    if IS_LINUX and shutil.which("gsettings"):
+            result = "dark"
+    elif IS_LINUX and shutil.which("gsettings"):
         try:
             proc = run_cmd(
                 ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
@@ -958,11 +970,13 @@ def detect_os_theme() -> str:
                 timeout=2,
             )
             out = (proc.stdout or "").lower()
-            if "prefer-light" in out or "default" in out:
-                return "light"
-            if "prefer-dark" in out:
-                return "dark"
+            if "prefer-light" in out:
+                result = "light"
+            elif "prefer-dark" in out:
+                result = "dark"
         except Exception:
-            pass
+            result = "dark"
 
-    return "dark"
+    with _OS_THEME_CACHE_LOCK:
+        _OS_THEME_CACHE = (time.monotonic(), result)
+    return result
