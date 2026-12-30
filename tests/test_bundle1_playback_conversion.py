@@ -304,6 +304,42 @@ class SmartFlacM4aPairTests(unittest.TestCase):
             self.assertEqual(snap_on["single_track_ids"], [t1])
             self.assertNotIn(t2, snap_on["single_track_ids"])
 
+    def test_single_does_not_hijack_named_album_flac_pair(self) -> None:
+        visible, pair_map, records = idx_mod._pair_tracks_lossless_and_native(
+            [
+                {
+                    "id": "m4a_single",
+                    "title": "Intro",
+                    "primary_artist": "Artist",
+                    "album": "Singles",
+                    "folder": "/music/singles",
+                    "ext": "m4a",
+                    "duration": 95.0,
+                    "bitrate": 256,
+                    "size": 3000,
+                    "path": "/music/singles/Intro.m4a",
+                    "filename": "Intro.m4a",
+                },
+                {
+                    "id": "flac_album",
+                    "title": "Intro",
+                    "primary_artist": "Artist",
+                    "album": "Album X",
+                    "folder": "/music/album_x",
+                    "ext": "flac",
+                    "duration": 95.0,
+                    "bitrate": 900,
+                    "sample_rate": 44100,
+                    "size": 15000,
+                    "path": "/music/album_x/Intro.flac",
+                    "filename": "Intro.flac",
+                },
+            ]
+        )
+        self.assertEqual(len(visible), 2)
+        self.assertEqual(pair_map, {})
+        self.assertEqual(records, [])
+
 
 class ConversionManagerAndOutputDirTests(unittest.TestCase):
     def test_convert_track_uses_spotify_ready_folder(self) -> None:
@@ -353,10 +389,11 @@ class ConversionManagerAndOutputDirTests(unittest.TestCase):
 
             captured_out_dir = {}
 
-            def fake_convert(src, fmt, keep_original=True, output_dir=None, normalize_lufs=False):
+            def fake_convert(src, fmt, keep_original=True, output_dir=None, target_stem=None, normalize_lufs=False):
                 captured_out_dir["output_dir"] = Path(output_dir)
                 Path(output_dir).mkdir(parents=True, exist_ok=True)
-                out_file = Path(output_dir) / f"{Path(src).stem}.{fmt}"
+                stem = target_stem or Path(src).stem
+                out_file = Path(output_dir) / f"{stem}.{fmt}"
                 out_file.write_bytes(b"m4a-bytes")
                 return out_file
 

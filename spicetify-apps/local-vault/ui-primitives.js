@@ -1153,33 +1153,33 @@ function TrackContextMenu({
         ),
       isMulti &&
         onConvertBatch &&
-        tracks.some((tr) => tr.ext !== "m4a") &&
+        tracks.some((tr) => !tr.spotify_compatible) &&
         h(
           "button",
           {
             className: "lv-menu-item",
             onClick: () => {
               onClose();
-              onConvertBatch(tracks, "m4a");
+              onConvertBatch(tracks.filter((tr) => !tr.spotify_compatible), "m4a");
             },
           },
           h(Icon, { name: "convert", size: 14 }),
-          `Convert ${tracks.length} to M4A`
+          `Convert ${tracks.filter((tr) => !tr.spotify_compatible).length} Non-Spotify to M4A`
         ),
       isMulti &&
         onConvertBatch &&
-        tracks.some((tr) => tr.ext !== "mp3") &&
+        tracks.some((tr) => !tr.spotify_compatible) &&
         h(
           "button",
           {
             className: "lv-menu-item",
             onClick: () => {
               onClose();
-              onConvertBatch(tracks, "mp3");
+              onConvertBatch(tracks.filter((tr) => !tr.spotify_compatible), "mp3");
             },
           },
           h(Icon, { name: "convert", size: 14 }),
-          `Convert ${tracks.length} to MP3`
+          `Convert ${tracks.filter((tr) => !tr.spotify_compatible).length} Non-Spotify to MP3`
         ),
       onSendQr &&
         h(
@@ -1694,12 +1694,14 @@ function PreviewMiniPlayer({
   const [muted, setMuted] = React.useState(false);
   const [scrubbing, setScrubbing] = React.useState(false);
   const scrubRef = React.useRef(null);
+  const scrubCleanupRef = React.useRef(null);
   const prevVolRef = React.useRef(volume || 0.85);
 
   const pauseSpotifyMainPlayer = React.useCallback(() => {
     try {
       const state = Spicetify.Platform?.PlayerAPI?.getState?.();
-      if (state && !state.isPaused) {
+      const spPlaying = state ? !state.isPaused : Boolean(Spicetify.Player?.isPlaying?.());
+      if (spPlaying) {
         if (typeof Spicetify.Platform?.PlayerAPI?.pause === "function") {
           Spicetify.Platform.PlayerAPI.pause();
         } else if (typeof Spicetify.Player?.pause === "function") {
@@ -1707,6 +1709,13 @@ function PreviewMiniPlayer({
         }
       }
     } catch {}
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
+    };
   }, []);
 
   // Mutual auto-pause: when Spotify's main player starts playing, pause local preview
@@ -1755,32 +1764,49 @@ function PreviewMiniPlayer({
     }
   }
 
-  function seekToClientX(clientX) {
+  function computeSeekTime(clientX) {
     const bar = scrubRef.current;
     const el = audioRef.current;
-    if (!bar || !el) return;
+    if (!bar) return null;
     const rect = bar.getBoundingClientRect();
-    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
-    if (!rect.width || !total) return;
+    const total = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
+    if (!rect.width || !total) return null;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const nextTime = ratio * total;
-    el.currentTime = nextTime;
-    setCurrentTime(nextTime);
+    return ratio * total;
   }
 
   function handleScrubPointerDown(e) {
     e.preventDefault();
+    scrubCleanupRef.current?.();
     setScrubbing(true);
-    seekToClientX(e.clientX);
-    const onMove = (ev) => seekToClientX(ev.clientX);
-    const onUp = (ev) => {
-      seekToClientX(ev.clientX);
-      setScrubbing(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+    let lastTime = computeSeekTime(e.clientX);
+    if (lastTime !== null) setCurrentTime(lastTime);
+    const onMove = (ev) => {
+      const nextTime = computeSeekTime(ev.clientX);
+      if (nextTime !== null) {
+        lastTime = nextTime;
+        setCurrentTime(nextTime);
+      }
     };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      scrubCleanupRef.current = null;
+    };
+    const onEnd = (ev) => {
+      cleanup();
+      const finalTime = computeSeekTime(ev.clientX) ?? lastTime;
+      if (finalTime !== null && audioRef.current) {
+        audioRef.current.currentTime = finalTime;
+        setCurrentTime(finalTime);
+      }
+      setScrubbing(false);
+    };
+    scrubCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
   }
 
   if (!track) return null;

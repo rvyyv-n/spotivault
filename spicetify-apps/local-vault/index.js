@@ -30,8 +30,8 @@ function LocalVaultApp() {
       return "";
     }
   });
-  const prevConvertDoneRef = React.useRef(0);
-  const cloudImportAvailable = React.useMemo(() => getSpotifyCloudImportFlagState() !== false, []);
+  const seenConvertStateRef = React.useRef(new Map()); // jobId -> completedCount
+  const [cloudImportAvailable, setCloudImportAvailable] = React.useState(() => getSpotifyCloudImportFlagState() !== false);
 
   const initialRoute = React.useMemo(
     () => parseLocalVaultRoute(Spicetify.Platform?.History?.location) || {
@@ -318,7 +318,10 @@ function LocalVaultApp() {
       const nextJobs = dRes.jobs || [];
       const nextConvJobs = convRes?.jobs || [];
       prevDoneRef.current = nextJobs.filter((j) => j.status === "completed").length;
-      prevConvertDoneRef.current = nextConvJobs.filter((j) => j.status === "completed").length;
+      const seenMap = new Map();
+      for (const cj of nextConvJobs) seenMap.set(cj.id, Number(cj.completed || 0));
+      seenConvertStateRef.current = seenMap;
+      setCloudImportAvailable(getSpotifyCloudImportFlagState() !== false);
       if (typeof libRes.library_version === "number") lastLibVerRef.current = libRes.library_version;
       if (hRes?.platform) setHostOs(detectClientOs(hRes.platform));
       setOnline(true);
@@ -418,13 +421,19 @@ function LocalVaultApp() {
         const cRes = await api("/api/convert/jobs");
         if (cancelled) return;
         const nextJobs = cRes.jobs || [];
-        const nextDone = nextJobs.filter((j) => j.status === "completed").length;
+        let shouldRefresh = false;
+        const prevMap = seenConvertStateRef.current;
+        for (const cj of nextJobs) {
+          const prevDone = prevMap.get(cj.id) || 0;
+          const curDone = Number(cj.completed || 0);
+          if (curDone > prevDone) {
+            shouldRefresh = true;
+          }
+          prevMap.set(cj.id, curDone);
+        }
         setConvertJobs(nextJobs);
-        if (nextDone > prevConvertDoneRef.current) {
-          prevConvertDoneRef.current = nextDone;
+        if (shouldRefresh) {
           refreshLibrary(false);
-        } else {
-          prevConvertDoneRef.current = nextDone;
         }
       } catch {}
     }, 650);
@@ -435,6 +444,15 @@ function LocalVaultApp() {
   }, [online, hasActiveConversions, refreshLibrary]);
 
   async function handlePlayTrack(track, contextTracks = [], opts = {}) {
+    // Toggle Play/Pause immediately if this exact track is already open in the Local Preview player
+    if (!opts.forceStart && previewTrack && previewTrack.id === track.id && previewAudioRef.current) {
+      if (previewAudioRef.current.paused) {
+        previewAudioRef.current.play?.().catch?.(() => {});
+      } else {
+        previewAudioRef.current.pause();
+      }
+      return;
+    }
     let activeIndex = spotifyIndex;
     let spItem = resolvedByTrackId.get(track.id) || resolveSpotifyItem(track, activeIndex);
     // If Spotify hadn't finished indexing Local Files when Local Vault first mounted, refresh once on demand
@@ -485,15 +503,6 @@ function LocalVaultApp() {
           ? "Enable Local Files in Spotify Settings for native playback — playing local preview"
           : "Not indexed in Spotify Local Files yet — playing local preview"
       );
-    }
-    // Fallback: toggle Play/Pause if this exact track is already open in the Local Preview player
-    if (!opts.forceStart && previewTrack && previewTrack.id === track.id && previewAudioRef.current) {
-      if (previewAudioRef.current.paused) {
-        previewAudioRef.current.play?.().catch?.(() => {});
-      } else {
-        previewAudioRef.current.pause();
-      }
-      return;
     }
     previewContextRef.current = contextTracks?.length ? contextTracks : [track];
     setPreviewTrack(track);
@@ -2137,15 +2146,18 @@ function LocalVaultApp() {
               h(Icon, { name: "playlistAdd", size: 13 }),
               "Playlist / Actions…"
             ),
-            selectedObjects.some((tr) => tr.ext !== "m4a") &&
+            selectedObjects.some((tr) => !tr.spotify_compatible) &&
               h(
                 "button",
                 {
                   className: "lv-btn lv-btn-sm",
-                  onClick: () => handleConvertBatch(selectedObjects, "m4a", `Convert ${plural(selectedObjects.length, "track")} to M4A`),
+                  onClick: () => {
+                    const nonNative = selectedObjects.filter((tr) => !tr.spotify_compatible);
+                    handleConvertBatch(nonNative, "m4a", `Convert ${plural(nonNative.length, "track")} to M4A`);
+                  },
                 },
                 h(Icon, { name: "convert", size: 13 }),
-                "Convert to M4A"
+                `Convert ${selectedObjects.filter((tr) => !tr.spotify_compatible).length} to M4A`
               ),
             cloudImportAvailable !== false &&
               selectedObjects.some((tr) => !resolvedByTrackId.get(tr.id)?.isImported) &&

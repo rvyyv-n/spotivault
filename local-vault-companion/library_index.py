@@ -164,18 +164,26 @@ def _pair_tracks_lossless_and_native(
         used_lossless: set[str] = set()
         for nat in natives:
             nat_dur = float(nat.get("duration") or 0)
+            if nat_dur <= 0:
+                continue
             nat_alb = (nat.get("album") or "").strip()
             nat_alb_k = "" if is_single_album(nat_alb) else _norm_album_key(nat_alb)
+            nat_folder_k = path_key(nat.get("folder") or "")
             best_ll = None
             for ll in lossless:
                 if ll["id"] in used_lossless:
                     continue
                 ll_dur = float(ll.get("duration") or 0)
-                if nat_dur > 0 and ll_dur > 0 and abs(nat_dur - ll_dur) > 2.5:
+                if ll_dur <= 0 or abs(nat_dur - ll_dur) > 2.5:
                     continue
                 ll_alb = (ll.get("album") or "").strip()
                 ll_alb_k = "" if is_single_album(ll_alb) else _norm_album_key(ll_alb)
-                if nat_alb_k and ll_alb_k and nat_alb_k != ll_alb_k:
+                same_folder = bool(nat_folder_k and nat_folder_k == path_key(ll.get("folder") or ""))
+                # Require matching album context (both same named album, both loose singles, or same folder)
+                if nat_alb_k and ll_alb_k:
+                    if nat_alb_k != ll_alb_k:
+                        continue
+                elif (nat_alb_k or ll_alb_k) and not same_folder:
                     continue
                 best_ll = ll
                 break
@@ -284,6 +292,7 @@ class LibraryIndex:
         self._snap_cache_key: tuple[Any, ...] | None = None
         self._snap_cache_val: dict[str, Any] | None = None
         self._pair_map: dict[str, str] = {}
+        self._pair_map_version: int = -1
         self._init_db()
 
     def _invalidate_cache(self) -> None:
@@ -875,6 +884,7 @@ class LibraryIndex:
             pair_records = []
         with self._lock:
             self._pair_map = pair_map
+            self._pair_map_version = self._version
 
         # Build Albums:
         # - Loose tracks ("Singles", "Single", "Unknown Album", "") are tracked in `single_track_ids`
@@ -1542,25 +1552,24 @@ class LibraryIndex:
 
     def _find_pair_partner_id(self, track_id: str) -> str | None:
         """Locate the paired lossless/Spotify-native counterpart for `track_id`, if any."""
-        with self._lock:
-            cached = self._pair_map.get(track_id)
-        if cached:
-            return cached
         cfg = load_config()
         if not cfg.get("deduplicate_lossless_pairs", True):
             return None
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM tracks").fetchall()
-        aliases = cfg.get("artist_aliases") or {}
-        raw_tracks = [self._row_to_dict(r) for r in rows]
-        for t in raw_tracks:
-            t["primary_artist"] = extract_primary_artist(
-                t.get("artist", ""), t.get("album_artist", ""), aliases
-            )
-        _, pair_map, _ = _pair_tracks_lossless_and_native(raw_tracks)
         with self._lock:
+            if self._pair_map_version == self._version:
+                return self._pair_map.get(track_id)
+            with self._connect() as conn:
+                rows = conn.execute("SELECT * FROM tracks").fetchall()
+            aliases = cfg.get("artist_aliases") or {}
+            raw_tracks = [self._row_to_dict(r) for r in rows]
+            for t in raw_tracks:
+                t["primary_artist"] = extract_primary_artist(
+                    t.get("artist", ""), t.get("album_artist", ""), aliases
+                )
+            _, pair_map, _ = _pair_tracks_lossless_and_native(raw_tracks)
             self._pair_map = pair_map
-        return pair_map.get(track_id)
+            self._pair_map_version = self._version
+            return pair_map.get(track_id)
 
     def update_track(
         self,
@@ -1811,6 +1820,7 @@ class LibraryIndex:
                     self.update_track(
                         t["id"],
                         tags={"artist": new_artist, "album_artist": new_aa},
+                        sync_paired=False,
                     )
                     updated += 1
                 except Exception as exc:
@@ -1837,8 +1847,9 @@ class LibraryIndex:
         track: dict[str, Any],
         cfg: dict[str, Any],
         custom_output_dir: str | None = None,
-    ) -> Path:
-        """Resolve `<spotify_ready_dir or download_dir>/<Artist>/<Album>/` for converted Spotify-native files."""
+        ext: str = ".m4a",
+    ) -> tuple[Path, str]:
+        """Resolve `(<spotify_ready_dir or download_dir>/<Artist>/<Album>/, clamped_stem)`."""
         raw_base = (custom_output_dir or "").strip() or (cfg.get("spotify_ready_dir") or "").strip() or (cfg.get("download_dir") or str(DEFAULT_DOWNLOAD_DIR))
         base = Path(raw_base).expanduser()
         aliases = cfg.get("artist_aliases") or {}
@@ -1847,15 +1858,16 @@ class LibraryIndex:
         ) or "Unknown Artist"
         album_raw = (track.get("album") or "").strip()
         album_dir = "Singles" if is_single_album(album_raw) else album_raw
-        a_seg, alb_seg, _ = _clamp_organize_path(
+        clean_ext = ext if ext.startswith(".") else f".{ext}"
+        a_seg, alb_seg, fname = _clamp_organize_path(
             base,
             sanitize_filename(artist_name, max_len=64),
             sanitize_filename(album_dir, max_len=64),
             "",
             sanitize_filename(Path(track["path"]).stem, max_len=120),
-            ".m4a",
+            clean_ext,
         )
-        return base / a_seg / alb_seg
+        return base / a_seg / alb_seg, Path(fname).stem
 
     def convert_track(
         self,
@@ -1873,16 +1885,18 @@ class LibraryIndex:
         fmt = (target_format or "m4a").lower().lstrip(".")
         cfg = load_config()
         resolved_out: Path | None = None
+        target_stem: str | None = None
         if output_dir is not None and str(output_dir).strip():
             resolved_out = Path(output_dir).expanduser()
         elif use_spotify_ready_dir and keep_original and fmt in {"m4a", "mp3"}:
-            resolved_out = self._resolve_spotify_ready_output_dir(track, cfg)
+            resolved_out, target_stem = self._resolve_spotify_ready_output_dir(track, cfg, ext=f".{fmt}")
 
         new_path = convert_audio_file(
             track["path"],
             fmt,
             keep_original=keep_original,
             output_dir=resolved_out,
+            target_stem=target_stem,
             normalize_lufs=normalize_lufs,
         )
         if not keep_original:

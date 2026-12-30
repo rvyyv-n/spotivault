@@ -113,40 +113,53 @@ def _candidate_spotify_prefs_files() -> list[Path]:
 
 
 def detect_spotify_prefs_local_dirs_strict() -> tuple[bool, list[str]]:
-    """Read Spotify's configured Local Files directories directly from Spotify prefs files.
+    """Read Spotify's configured Local Files directories directly from the active user's prefs file.
 
-    Returns `(prefs_found, dirs)` without injecting DEFAULT_DOWNLOAD_DIR.
+    Returns `(has_explicit_sources, dirs)` without injecting DEFAULT_DOWNLOAD_DIR.
+    Modern Spotify builds often store local-files sources in `local-files.bnk` rather than
+    writing `local-files.*` keys to `prefs`; when no `local-files.*` keys exist in `prefs`,
+    returns `(False, [])` so Sync Doctor reports unknown rather than raising false alarms.
     """
     prefs_files = _candidate_spotify_prefs_files()
-    detected: list[str] = []
-    seen_keys: set[str] = set()
-    prefs_found = False
+    if not prefs_files:
+        return False, []
 
-    for prefs_file in prefs_files:
+    # Prefer the most recently modified Spotify user prefs file (active desktop account)
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    for prefs_file in sorted(prefs_files, key=_mtime, reverse=True):
         try:
             content = prefs_file.read_text(encoding="utf-8", errors="ignore")
-            prefs_found = True
-            for found in parse_spotify_prefs_local_dirs(content, check_exists=False):
-                key = path_key(found)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    detected.append(found)
         except OSError:
             continue
+        parsed = parse_spotify_prefs_local_dirs(content, check_exists=False)
+        if parsed:
+            return True, parsed
 
-    return prefs_found, detected
+    return False, []
 
 
 def _is_path_covered_by_roots(target_path: str, roots: list[str]) -> bool:
     """Return True if target_path matches or sits inside any root directory."""
-    tk = path_key(normalize_path(target_path)).replace("\\", "/").rstrip("/")
+    tk = path_key(normalize_path(target_path)).replace("\\", "/")
+    if len(tk) > 1:
+        tk = tk.rstrip("/")
     if not tk:
         return False
     for r in roots:
-        rk = path_key(normalize_path(r)).replace("\\", "/").rstrip("/")
+        rk = path_key(normalize_path(r)).replace("\\", "/")
+        if len(rk) > 1:
+            rk = rk.rstrip("/")
         if not rk:
             continue
-        if tk == rk or tk.startswith(rk + "/"):
+        if rk == "/":
+            if tk.startswith("/"):
+                return True
+        elif tk == rk or tk.startswith(rk + "/"):
             return True
     return False
 

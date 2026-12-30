@@ -89,7 +89,7 @@ function getOsLabels(hostOs) {
 function normalizePathKey(p) {
   let s = String(p || "").trim().replace(/\\/g, "/");
   if (s.length > 1) s = s.replace(/\/+$/, "");
-  if (/^[a-zA-Z]:\//.test(s) || s.startsWith("//")) {
+  if (/^[a-zA-Z]:(?:\/|$)/.test(s) || s.startsWith("//")) {
     return s.toLowerCase();
   }
   return s;

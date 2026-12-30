@@ -616,7 +616,7 @@ def search_music_sources(
 
     return {
         "query": q,
-        "results": combined[: max(limit, 18)],
+        "results": combined[:limit],
         "counts": {
             "catalog": len(cat_items),
             "youtube": len(yt_items),
@@ -1713,13 +1713,14 @@ def convert_audio_file(
     keep_original: bool = True,
     *,
     output_dir: str | Path | None = None,
+    target_stem: str | None = None,
     normalize_lufs: bool = False,
 ) -> Path:
     """Convert an existing local audio file to m4a, mp3, wav, or flac preserving tags & artwork.
 
-    When `output_dir` is given, writes the converted file into that folder (leaving archival
-    originals untouched in their source folder). When `normalize_lufs` is True, applies
-    EBU R128 loudness normalization (`-14 LUFS`, `-1.5 dBTP` true peak) via ffmpeg `loudnorm`.
+    When `output_dir` is given, writes the converted file into that folder without overwriting
+    an existing file (leaving archival originals untouched in their source folder). When
+    `normalize_lufs` is True, applies EBU R128 loudness normalization (`-14 LUFS`, `-1.5 dBTP`).
     """
     src = Path(file_path)
     if not src.exists():
@@ -1729,13 +1730,16 @@ def convert_audio_file(
     if fmt not in {"m4a", "mp3", "wav", "flac"}:
         raise ValueError(f"Unsupported target format: {target_format}")
 
+    stem = (target_stem or src.stem).strip() or src.stem
     if output_dir is not None:
         out_dir = Path(output_dir).expanduser()
         out_dir.mkdir(parents=True, exist_ok=True)
-        dst = out_dir / f"{src.stem}.{fmt}"
-        if dst.resolve() == src.resolve():
+        dst = out_dir / f"{stem}.{fmt}"
+        if dst.exists() and dst.resolve() == src.resolve():
             return src
-        tmp_dst = out_dir / f".{src.stem}.{uuid.uuid4().hex[:8]}.{fmt}"
+        if dst.exists():
+            dst = _unique_dest_path(out_dir, f"{stem} ({fmt.upper()})", f".{fmt}")
+        tmp_dst = out_dir / f".lvtmp.{uuid.uuid4().hex[:8]}.{fmt}"
     else:
         dst = src.with_suffix(f".{fmt}")
         if dst == src:
@@ -1772,13 +1776,17 @@ def convert_audio_file(
         cmd += ["-c:a", "flac", "-compression_level", "5"]
 
     cmd += ["-map_metadata", "0", str(tmp_dst)]
-    proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
-    if proc.returncode != 0 or not tmp_dst.exists():
-        tmp_dst.unlink(missing_ok=True)
-        raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
-
-    if tmp_dst != dst:
-        os.replace(tmp_dst, dst)
+    try:
+        proc = run_cmd(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+            raise RuntimeError(f"Conversion failed: {proc.stderr.strip()}")
+        if tmp_dst != dst:
+            os.replace(tmp_dst, dst)
+    except Exception:
+        if tmp_dst != dst:
+            tmp_dst.unlink(missing_ok=True)
+        raise
 
     if not keep_original:
         src.unlink(missing_ok=True)
@@ -2729,7 +2737,7 @@ class ConversionJob:
 
 
 class ConversionManager:
-    """Thread-pooled asynchronous converter for albums and multi-track selections."""
+    """Daemon-threaded asynchronous converter for albums and multi-track selections."""
 
     MAX_HISTORY = 25
 
@@ -2744,7 +2752,7 @@ class ConversionManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, ConversionJob] = {}
         self._order: list[str] = []
-        self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        self._sem = threading.Semaphore(max(1, max_workers))
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -2805,7 +2813,7 @@ class ConversionManager:
             self._jobs[job.id] = job
             self._order.append(job.id)
             self._prune_finished_locked()
-        self._pool.submit(self._run_job, job)
+        threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
         return job
 
     def cancel(self, job_id: str) -> bool:
@@ -2832,67 +2840,68 @@ class ConversionManager:
             return True
 
     def _run_job(self, job: ConversionJob) -> None:
-        if job._cancelled:
-            return
-        job.status = "converting"
-        total = max(1, job.total)
-        try:
-            for idx, tid in enumerate(job.track_ids, start=1):
+        with self._sem:
+            if job._cancelled:
+                return
+            job.status = "converting"
+            total = max(1, job.total)
+            try:
+                for idx, tid in enumerate(job.track_ids, start=1):
+                    if job._cancelled:
+                        job.status = "cancelled"
+                        job.message = f"Cancelled after {job.completed}/{total}"
+                        job.completed_at = time.time()
+                        return
+                    track = self._get_track_fn(tid)
+                    title = (track or {}).get("title") or tid
+                    job.current_title = title
+                    job.message = f"Converting {idx}/{total}: {title}"
+                    try:
+                        if track and (track.get("ext") or "").lower() == job.target_format:
+                            job.skipped += 1
+                        else:
+                            res = self._convert_fn(
+                                tid,
+                                job.target_format,
+                                keep_original=job.keep_original,
+                                output_dir=job.output_dir,
+                                use_spotify_ready_dir=job.use_spotify_ready_dir,
+                                normalize_lufs=job.normalize_lufs,
+                            )
+                            job.completed += 1
+                            job.results.append(
+                                {
+                                    "source_id": tid,
+                                    "id": res.get("id"),
+                                    "path": res.get("path"),
+                                    "title": res.get("title") or title,
+                                }
+                            )
+                    except Exception as exc:
+                        job.failed += 1
+                        job.errors.append({"id": tid, "title": title, "error": str(exc)})
+                    job.progress = (idx / total) * 100.0
+
                 if job._cancelled:
                     job.status = "cancelled"
-                    job.message = f"Cancelled after {job.completed}/{total}"
                     job.completed_at = time.time()
                     return
-                track = self._get_track_fn(tid)
-                title = (track or {}).get("title") or tid
-                job.current_title = title
-                job.message = f"Converting {idx}/{total}: {title}"
-                try:
-                    if track and (track.get("ext") or "").lower() == job.target_format:
-                        job.skipped += 1
-                    else:
-                        res = self._convert_fn(
-                            tid,
-                            job.target_format,
-                            keep_original=job.keep_original,
-                            output_dir=job.output_dir,
-                            use_spotify_ready_dir=job.use_spotify_ready_dir,
-                            normalize_lufs=job.normalize_lufs,
-                        )
-                        job.completed += 1
-                        job.results.append(
-                            {
-                                "source_id": tid,
-                                "id": res.get("id"),
-                                "path": res.get("path"),
-                                "title": res.get("title") or title,
-                            }
-                        )
-                except Exception as exc:
-                    job.failed += 1
-                    job.errors.append({"id": tid, "title": title, "error": str(exc)})
-                job.progress = (idx / total) * 100.0
 
-            if job._cancelled:
-                job.status = "cancelled"
+                if job.failed > 0 and job.completed == 0 and job.skipped == 0:
+                    job.status = "error"
+                    job.message = f"Failed to convert {job.failed} track(s)"
+                else:
+                    job.status = "completed"
+                    parts = []
+                    if job.completed:
+                        parts.append(f"Converted {job.completed}")
+                    if job.skipped:
+                        parts.append(f"{job.skipped} already {job.target_format.upper()}")
+                    if job.failed:
+                        parts.append(f"{job.failed} failed")
+                    job.message = " · ".join(parts) or "Done"
+                job.progress = 100.0
                 job.completed_at = time.time()
-                return
-
-            if job.failed > 0 and job.completed == 0 and job.skipped == 0:
-                job.status = "error"
-                job.message = f"Failed to convert {job.failed} track(s)"
-            else:
-                job.status = "completed"
-                parts = []
-                if job.completed:
-                    parts.append(f"Converted {job.completed}")
-                if job.skipped:
-                    parts.append(f"{job.skipped} already {job.target_format.upper()}")
-                if job.failed:
-                    parts.append(f"{job.failed} failed")
-                job.message = " · ".join(parts) or "Done"
-            job.progress = 100.0
-            job.completed_at = time.time()
-        finally:
-            with self._lock:
-                self._prune_finished_locked()
+            finally:
+                with self._lock:
+                    self._prune_finished_locked()

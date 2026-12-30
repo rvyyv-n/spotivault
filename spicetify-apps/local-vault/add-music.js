@@ -30,6 +30,7 @@ function AddMusicView({
   const [searching, setSearching] = React.useState(false);
   const [searchResults, setSearchResults] = React.useState(null); // { query, results, counts }
   const [searchSource, setSearchSource] = React.useState("all");
+  const searchReqIdRef = React.useRef(0);
   const [clipboardUrl, setClipboardUrl] = React.useState("");
   const dismissedClipRef = React.useRef("");
   const [isDragOver, setIsDragOver] = React.useState(false);
@@ -311,6 +312,7 @@ function AddMusicView({
     if (!q) return;
     cancelLocalImport();
     setProbeResult(null);
+    const reqId = ++searchReqIdRef.current;
     setSearching(true);
     setSearchSource("all");
     try {
@@ -318,6 +320,7 @@ function AddMusicView({
         method: "POST",
         body: JSON.stringify({ query: q, sources: "all", limit: 14 }),
       });
+      if (reqId !== searchReqIdRef.current) return;
       setSearchResults({
         query: q,
         results: res.results || [],
@@ -327,13 +330,14 @@ function AddMusicView({
         notify(`No results found for "${q}"`);
       }
     } catch (err) {
-      notify(err.message, true);
+      if (reqId === searchReqIdRef.current) notify(err.message, true);
     } finally {
-      setSearching(false);
+      if (reqId === searchReqIdRef.current) setSearching(false);
     }
   }
 
   async function handleInputSubmit(rawVal) {
+    if (probing || searching) return;
     const val = (rawVal ?? urlInput).trim();
     if (!val) return;
     if (looksLikeMusicUrl(val)) {
@@ -348,6 +352,8 @@ function AddMusicView({
     const target = (rawUrl ?? urlInput).trim();
     if (!target) return;
     cancelLocalImport();
+    searchReqIdRef.current += 1;
+    setSearching(false);
     setSearchResults(null);
     probeReqIdRef.current += 1;
     probeDirtyRef.current = new Set();
