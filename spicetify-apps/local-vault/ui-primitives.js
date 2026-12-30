@@ -2236,6 +2236,17 @@ function LiveLyricsView({
     };
   }, []);
 
+  // Feed local track cover into --am-cover so Liquid Glass's full-bleed /lyrics backdrop works on local files
+  React.useEffect(() => {
+    if (!coverUrl) return;
+    const prev = document.documentElement.style.getPropertyValue("--am-cover");
+    document.documentElement.style.setProperty("--am-cover", `url("${coverUrl}")`);
+    document.documentElement.classList.add("am-has-cover");
+    return () => {
+      if (prev) document.documentElement.style.setProperty("--am-cover", prev);
+    };
+  }, [coverUrl]);
+
   if (!displayTitle) {
     return h(
       "div",
@@ -2254,62 +2265,44 @@ function LiveLyricsView({
     );
   }
 
+  const showIntroDots = isSynced && activeIdx === -1 && typeof lines[0]?.time_ms === "number" && lines[0].time_ms > 1200;
+
   return h(
     "div",
     { className: "lv-lyrics-page" },
     coverUrl &&
       h("div", {
         className: "lv-lyrics-bg",
-        style: { backgroundImage: `url("${coverUrl}")` },
+        style: {
+          backgroundImage: `linear-gradient(rgba(var(--spice-rgb-main, 18, 18, 18), 0.72), rgba(var(--spice-rgb-main, 18, 18, 18), 0.72)), url("${coverUrl}")`,
+        },
       }),
     h(
       "div",
-      { className: "lv-lyrics-topbar" },
+      { className: "lv-lyrics-actions" },
       h(
         "button",
-        { type: "button", className: "lv-btn lv-btn-sm lv-btn-ghost", onClick: onGoBack },
-        h(Icon, { name: "back", size: 14 }),
-        "Local Vault"
+        {
+          type: "button",
+          className: "lv-btn lv-btn-icon",
+          title: "Re-fetch lyrics from LRCLIB",
+          disabled: refetching || loading,
+          onClick: () => loadLyrics(true),
+        },
+        h(Icon, { name: "refresh", size: 14 })
       ),
-      h(
-        "div",
-        { className: "lv-lyrics-now" },
-        coverUrl &&
-          h("div", { className: "lv-track-thumb", style: { width: 32, height: 32, flexShrink: 0 } }, h(SafeArt, { src: coverUrl, iconSize: 14 })),
-        h(
-          "div",
-          { style: { minWidth: 0 } },
-          h("div", { className: "lv-truncate", style: { fontWeight: 700, fontSize: 13.5 } }, displayTitle),
-          h("div", { className: "lv-truncate", style: { fontSize: 11.5, color: "var(--lv-subtext)" } }, displayArtist)
-        )
-      ),
-      h(
-        "div",
-        { style: { display: "flex", gap: 6, alignItems: "center" } },
+      activeTrack &&
+        onEditLyrics &&
         h(
           "button",
           {
             type: "button",
             className: "lv-btn lv-btn-icon",
-            title: "Re-fetch lyrics from LRCLIB",
-            disabled: refetching || loading,
-            onClick: () => loadLyrics(true),
+            title: "Edit or attach .lrc lyrics",
+            onClick: () => onEditLyrics(activeTrack),
           },
-          h(Icon, { name: "refresh", size: 14 })
-        ),
-        activeTrack &&
-          onEditLyrics &&
-          h(
-            "button",
-            {
-              type: "button",
-              className: "lv-btn lv-btn-icon",
-              title: "Edit or attach .lrc lyrics",
-              onClick: () => onEditLyrics(activeTrack),
-            },
-            h(Icon, { name: "edit", size: 14 })
-          )
-      )
+          h(Icon, { name: "edit", size: 14 })
+        )
     ),
 
     h(
@@ -2352,6 +2345,14 @@ function LiveLyricsView({
         h(
           "div",
           { className: "lv-lyrics-lines" },
+          showIntroDots &&
+            h(
+              "div",
+              { className: "lv-lyrics-intro-dots", "aria-hidden": "true" },
+              h("span"),
+              h("span"),
+              h("span")
+            ),
           lines.map((line, i) => {
             const text = line.text || "♪";
             let cls = "lv-lyric-line";
