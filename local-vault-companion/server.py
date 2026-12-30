@@ -56,6 +56,7 @@ from metadata_ai import (
 )
 from platform_utils import (
     close_managed_logs,
+    detect_os_theme,
     normalize_path,
     pick_file,
     pick_folder,
@@ -292,6 +293,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                         "download_dir": cfg["download_dir"],
                         "watched_dirs": cfg["watched_dirs"],
                         "library_version": INDEX._version,
+                        "system_theme": detect_os_theme(),
                     }
                 )
                 return
