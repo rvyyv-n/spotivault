@@ -54,6 +54,10 @@ class TestPlatformUtils(unittest.TestCase):
                     top = node.module.split(".", 1)[0]
                     self.assertIn(top, allowed, f"Third-party import {top!r} in {py_file.name}")
 
+    def test_detect_os_theme_returns_valid_mode(self) -> None:
+        theme = lv_platform.detect_os_theme()
+        self.assertIn(theme, {"light", "dark"})
+
     def test_path_normalization_and_id_stability(self) -> None:
         song = self.root / "My Artist" / "Track.mp3"
         song.parent.mkdir(parents=True, exist_ok=True)
