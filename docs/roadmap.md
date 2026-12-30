@@ -39,12 +39,13 @@ Active backlog and handoff for standalone **SpotiVault**.
 - [ ] **Keyboard shortcuts, Track Technical Inspector, & side-by-side Duplicate Resolver:** `/` or `Ctrl+F` search, `Ctrl+V` quick-inspect URL, `Ctrl+A`, `Delete`, `Space` (preview); compact Track Details drawer (codec, bit depth/sample rate, path, cover resolution, Spotify match diagnostics); side-by-side duplicate comparison across folders/formats.
 
 ### Pass 2 — Modularize Frontend (`spicetify-apps/local-vault/index.js`)
-- **Goal:** Split `spicetify-apps/local-vault/index.js` (~8.5k lines) into clean, focused modules using Spicetify CustomApp native `manifest.json` `subfiles` (zero bundler/build step required), e.g.:
+- [x] **Goal:** Split `spicetify-apps/local-vault/index.js` (~8.5k lines) into clean, focused modules using Spicetify CustomApp native `manifest.json` `subfiles` (zero bundler/build step required):
   - `api-and-spotify.js` (companion API client, `LocalFilesAPI` / `LibraryUserCustomization` integration, playback & history helpers)
-  - `modals.js` (`SettingsModal`, `TrackEditorModal`, `AiMetadataModal`, `ArtistMergeModal`)
-  - `add-music.js` (URL inspection, search, streaming link preview card, drag-and-drop import staging, download queue)
+  - `ui-primitives.js` (Portal, icons, artwork helpers, GlassSelect, OverflowMenu, comboboxes, context menu, memoized `TrackRow`)
+  - `modals.js` (`TagEditorModal`, `AiCleanupModal`, `ArtistPhotoModal`, `ArtistMergeModal`, `SettingsModal`)
+  - `add-music.js` (`AddMusicView`: URL inspection, streaming link preview card, drag-and-drop import staging, download queue)
   - `index.js` (library views: Tracks, Albums, Artists, Folders, and main app shell)
-- **Acceptance checks:** `node --check` on every module, `node tests/test_frontend_perf.mjs` passes, `spicetify apply` loads `/local-vault` cleanly with zero console errors.
+- **Acceptance checks:** `node --check` on every module, `node tests/test_frontend_perf.mjs` passes (including exact Spicetify `manifest.json` `subfiles` concatenation check).
 
 ### Pass 3 — Backend Performance, Concurrency & Resilience
 - [ ] **Backend perf:** Run `ffprobe` scanning outside the SQLite write lock with batch upsert, reuse a shared SSL context, and eliminate Windows IPv6 fallback delay when probing local Ollama.

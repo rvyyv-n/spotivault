@@ -151,13 +151,79 @@ function testQuickDropUpdateMemoization() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Verify Spicetify CustomApp manifest.json subfiles bundle cleanly in exact Spicetify order
+// ---------------------------------------------------------------------------
+function testSpicetifyModularBundle() {
+  const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const manifest = JSON.parse(fs.readFileSync(path.join(appDir, "manifest.json"), "utf8"));
+  assert.ok(Array.isArray(manifest.subfiles) && manifest.subfiles.length >= 4, "manifest.json must declare modular subfiles");
+
+  const fileNames = ["index.js", ...manifest.subfiles];
+  const parts = [];
+  for (const fname of fileNames) {
+    const fullPath = path.join(appDir, fname);
+    assert.ok(fs.existsSync(fullPath), `Missing CustomApp subfile: ${fname}`);
+    const content = fs.readFileSync(fullPath, "utf8");
+    // Individual syntax check via vm.Script
+    new vm.Script(content, { filename: fname });
+    parts.push(content);
+  }
+
+  // Simulate Spicetify's exact RefreshApps webpack wrapper:
+  // index.js first, followed by each subfile separated by "\n", inside (e, t, n) => { "use strict"; ... }
+  const combined = parts.join("\n");
+  const wrapped = `(function(e, t, n) {\n"use strict";\nn.r(t), n.d(t, { default: () => render });\n${combined}\n})`;
+
+  const exported = {};
+  const webpackRequire = {
+    r: () => {},
+    d: (_target, defs) => {
+      for (const [k, getter] of Object.entries(defs)) {
+        Object.defineProperty(exported, k, { enumerable: true, get: getter });
+      }
+    },
+  };
+  const createdElements = [];
+  const sandbox = {
+    console,
+    URLSearchParams,
+    decodeURIComponent,
+    encodeURIComponent,
+    navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Spicetify: {
+      React: {
+        createElement(type, props, ...children) {
+          const el = { type, props, children };
+          createdElements.push(el);
+          return el;
+        },
+      },
+    },
+    window: null,
+  };
+  sandbox.window = sandbox;
+
+  const moduleFn = vm.runInNewContext(wrapped, sandbox, { filename: "spicetify-routes-local-vault.js" });
+  moduleFn({}, exported, webpackRequire);
+
+  assert.equal(typeof exported.default, "function", "Spicetify default export must resolve to render()");
+  assert.equal(sandbox.window.render, exported.default, "window.render must match default export");
+  const rootEl = exported.default();
+  assert.equal(typeof rootEl?.type, "function", "render() must return LocalVaultApp React element");
+  assert.equal(rootEl.type.name, "LocalVaultApp");
+
+  console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
+}
+
+// ---------------------------------------------------------------------------
 // 2. Verify Local Vault URL route parser & builder round-trip (Back/Forward nav)
 // ---------------------------------------------------------------------------
 function testLocalVaultRoutes() {
-  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/index.js"), "utf8");
+  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/api-and-spotify.js"), "utf8");
   const startIdx = src.indexOf("function parseLocalVaultRoute(");
   const endIdx = src.indexOf("function armSpotifyImportRedirectGuard(");
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate route helpers in index.js");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate route helpers in api-and-spotify.js");
 
   const snippet = `${src.slice(startIdx, endIdx)}\nmodule.exports = { parseLocalVaultRoute, buildLocalVaultUrl };`;
   const mod = { exports: {} };
@@ -427,10 +493,14 @@ async function testQuickDropKeyboardAndMediaKeySkip() {
 // 5. Verify Unicode normKey, Windows backslash path helpers, and OS label helpers
 // ---------------------------------------------------------------------------
 function testUnicodeNormKeyAndWindowsPaths() {
-  const src = fs.readFileSync(path.join(repoRoot, "spicetify-apps/local-vault/index.js"), "utf8");
+  const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const src = fs.readFileSync(path.join(appDir, "api-and-spotify.js"), "utf8");
+  const allSrc = ["index.js", "api-and-spotify.js", "ui-primitives.js", "modals.js", "add-music.js"]
+    .map((f) => fs.readFileSync(path.join(appDir, f), "utf8"))
+    .join("\n");
   const startIdx = src.indexOf("function normKey(");
   const endIdx = src.indexOf("function stripExt(");
-  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate normKey/path helpers in index.js");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Could not locate normKey/path helpers in api-and-spotify.js");
 
   const snippet = `${src.slice(startIdx, endIdx)}\nmodule.exports = { normKey, detectClientOs, getOsLabels, normalizePathKey, pathsEqual, pathBasename, pathParentFolder };`;
   const mod = { exports: {} };
@@ -466,7 +536,7 @@ function testUnicodeNormKeyAndWindowsPaths() {
   assert.equal(getOsLabels("windows").trashNoun, "Recycle Bin");
   assert.equal(getOsLabels("macos").revealLabel, "Reveal in Finder");
   assert.equal(getOsLabels("linux").revealLabel, "Show in File Manager");
-  assert.ok(!src.includes("/Users/mujtabaabbas"), "Personal hardcoded macOS path must be removed from index.js");
+  assert.ok(!allSrc.includes("/Users/mujtabaabbas"), "Personal hardcoded macOS path must be removed from CustomApp files");
 
   console.log("PASS: Unicode normKey, Windows backslash/case path helpers, and OS labels verified");
 }
@@ -603,6 +673,7 @@ async function testQuickDropWindowsMediaKeyGating() {
 }
 
 testQuickDropUpdateMemoization();
+testSpicetifyModularBundle();
 testLocalVaultRoutes();
 await testQuickDropKeyboardAndMediaKeySkip();
 testUnicodeNormKeyAndWindowsPaths();
