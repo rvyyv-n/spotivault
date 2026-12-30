@@ -289,6 +289,7 @@ class LibraryIndex:
     def __init__(self, db_path: Path = DB_FILE) -> None:
         self._db_path = db_path
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
         self._version = 0
         self._snap_cache_key: tuple[Any, ...] | None = None
         self._snap_cache_val: dict[str, Any] | None = None
@@ -478,7 +479,16 @@ class LibraryIndex:
         return tuple(sorted((k, v[0], v[1]) for k, v in seen.items()))
 
     def scan_directories(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
-        """Incrementally scan all watched directories for audio files."""
+        """Incrementally scan all watched directories for audio files.
+
+        Serializes concurrent scans via `_scan_lock` while keeping `ffprobe` completely outside
+        `self._lock` so HTTP reads/edits never block, and re-validates both disk stat and DB row
+        freshness before writing each probed result to prevent TOCTOU overwrites.
+        """
+        with self._scan_lock:
+            return self._scan_directories_serialized(watched_dirs, force=force)
+
+    def _scan_directories_serialized(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
         # Map canonical path_key -> (normalized_path, mtime_ns, size) so Windows case/slash variants never duplicate rows
         discovered: dict[str, tuple[str, int, int]] = {}
         for raw_dir in watched_dirs:
@@ -542,7 +552,8 @@ class LibraryIndex:
             with ThreadPoolExecutor(max_workers=6) as pool:
                 probed = list(pool.map(_safe_probe, to_probe))
 
-        # Step 3: Batch-apply deletes & upserts inside one short SQLite write transaction
+        # Step 3: Batch-apply deletes & upserts inside one short SQLite write transaction,
+        # re-validating disk & DB state so concurrent edits/deletes during probing are never clobbered
         if duplicate_db_paths or stale_paths or probed:
             with self._lock, self._connect() as conn:
                 if duplicate_db_paths:
@@ -550,17 +561,35 @@ class LibraryIndex:
                     removed += len(duplicate_db_paths)
 
                 if stale_paths:
-                    conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in stale_paths])
-                    removed += len(stale_paths)
+                    # Only delete stale paths that still don't exist on disk (guards against concurrent move/import)
+                    actually_stale = [p for p in stale_paths if not os.path.exists(p)]
+                    if actually_stale:
+                        conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in actually_stale])
+                        removed += len(actually_stale)
+
+                cur_rows_by_key: dict[str, tuple[str, int, int]] = {}
+                for row in conn.execute("SELECT path, mtime_ns, size FROM tracks"):
+                    cur_rows_by_key[path_key(row["path"])] = (row["path"], row["mtime_ns"], row["size"])
 
                 for fkey, _path_str, info in probed:
                     if not info:
                         continue
-                    ex = existing_by_key.get(fkey)
-                    if ex is not None and ex[0] != info["path"]:
-                        conn.execute("DELETE FROM tracks WHERE path = ?", (ex[0],))
+                    # Skip if file was deleted/moved or rewritten on disk while ffprobe was running
+                    try:
+                        live_st = os.stat(info["path"])
+                    except OSError:
+                        continue
+                    if live_st.st_mtime_ns != info["mtime_ns"] or live_st.st_size != info["size"]:
+                        continue
+                    # Skip if another writer (e.g. Tag Editor) updated this DB row since Step 1
+                    orig_ex = existing_by_key.get(fkey)
+                    cur_ex = cur_rows_by_key.get(fkey)
+                    if cur_ex is not None and cur_ex != orig_ex:
+                        continue
+                    if cur_ex is not None and cur_ex[0] != info["path"]:
+                        conn.execute("DELETE FROM tracks WHERE path = ?", (cur_ex[0],))
                     self._upsert_track(conn, info)
-                    if fkey in existing_by_key:
+                    if orig_ex is not None:
                         updated += 1
                     else:
                         added += 1

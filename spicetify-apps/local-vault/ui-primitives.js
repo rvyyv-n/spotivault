@@ -1793,7 +1793,7 @@ function PreviewMiniPlayer({
     };
     const onEnd = (ev) => {
       cleanup();
-      const finalTime = computeSeekTime(ev.clientX) ?? lastTime;
+      const finalTime = ev.type === "pointercancel" ? lastTime : computeSeekTime(ev.clientX) ?? lastTime;
       if (finalTime !== null && audioRef.current) {
         audioRef.current.currentTime = finalTime;
         setCurrentTime(finalTime);
@@ -1980,14 +1980,24 @@ function ConfirmModal({
 }) {
   const React = getReact();
   const h = React.createElement;
+  const cancelBtnRef = React.useRef(null);
+  const confirmBtnRef = React.useRef(null);
+
+  React.useEffect(() => {
+    // Focus Cancel by default on destructive actions so accidental Enter cannot delete files
+    const target = danger ? cancelBtnRef.current : confirmBtnRef.current;
+    target?.focus?.();
+  }, [danger]);
 
   React.useEffect(() => {
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onCancel?.();
-      } else if (e.key === "Enter") {
+      } else if (e.key === "Enter" && !e.target?.closest?.("button")) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onConfirm?.();
       }
     };
@@ -2003,7 +2013,7 @@ function ConfirmModal({
       { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onCancel?.() },
       h(
         "div",
-        { className: "lv-sheet lv-modal", style: { width: "min(440px, 92vw)" } },
+        { className: "lv-sheet lv-modal", role: "alertdialog", "aria-modal": "true", style: { width: "min(440px, 92vw)" } },
         h(
           "div",
           { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 } },
@@ -2014,10 +2024,11 @@ function ConfirmModal({
         h(
           "div",
           { style: { display: "flex", justifyContent: "flex-end", gap: 8 } },
-          h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: onCancel }, cancelLabel),
+          h("button", { ref: cancelBtnRef, type: "button", className: "lv-btn lv-btn-ghost", onClick: onCancel }, cancelLabel),
           h(
             "button",
             {
+              ref: confirmBtnRef,
               type: "button",
               className: `lv-btn ${danger ? "lv-btn-danger" : "lv-btn-primary"}`,
               onClick: onConfirm,

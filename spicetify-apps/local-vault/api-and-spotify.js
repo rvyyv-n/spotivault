@@ -196,17 +196,27 @@ function normalizeSpotifyTrackEntry(it, source, index = null) {
   };
 }
 
-async function fetchAllSpotifyPages(fetchPage, pageSize = 500, maxPages = 30) {
+async function fetchAllSpotifyPages(fetchPage, pageSize = 500, maxPages = 60) {
   const all = [];
   let offset = 0;
   for (let page = 0; page < maxPages; page++) {
-    const res = await fetchPage(offset, pageSize);
+    let res;
+    try {
+      res = await fetchPage(offset, pageSize);
+    } catch (err) {
+      if (all.length > 0) break;
+      throw err;
+    }
     const batch = Array.isArray(res) ? res : res?.data || res?.items || [];
     if (!batch.length) break;
     all.push(...batch);
     const total = Number(res?.totalLength ?? res?.total ?? res?.unfilteredTotalLength ?? 0);
     offset += batch.length;
-    if (batch.length < pageSize || (total > 0 && offset >= total)) break;
+    if (total > 0) {
+      if (offset >= total) break;
+    } else if (batch.length < pageSize) {
+      break;
+    }
   }
   return all;
 }

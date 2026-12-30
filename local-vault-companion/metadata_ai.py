@@ -212,29 +212,34 @@ def _load_disk_cache() -> None:
             _DISK_CACHE = {}
 
 
+_DISK_FLUSH_IO_LOCK = threading.Lock()
+
+
 def _save_disk_cache() -> None:
     global _CACHE_FLUSH_TIMER
+    # Snapshot & serialize under _CACHE_LOCK, then perform file I/O + retries OUTSIDE _CACHE_LOCK
     with _CACHE_LOCK:
         _CACHE_FLUSH_TIMER = None
+        now = time.time()
+        expired_keys = [
+            k for k, v in _DISK_CACHE.items()
+            if not isinstance(v, dict) or (now - float(v.get("ts", 0))) >= CACHE_TTL_SEC
+        ]
+        for k in expired_keys:
+            _DISK_CACHE.pop(k, None)
+        if len(_DISK_CACHE) > MAX_DISK_CACHE_ENTRIES:
+            newest = sorted(_DISK_CACHE.items(), key=lambda kv: float(kv[1].get("ts", 0)), reverse=True)
+            _DISK_CACHE.clear()
+            _DISK_CACHE.update(newest[:MAX_DISK_CACHE_ENTRIES])
+        serialized = json.dumps(_DISK_CACHE, ensure_ascii=False, separators=(",", ":"))
+
+    with _DISK_FLUSH_IO_LOCK:
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            now = time.time()
-            # Drop expired entries before writing
-            expired_keys = [
-                k for k, v in _DISK_CACHE.items()
-                if not isinstance(v, dict) or (now - float(v.get("ts", 0))) >= CACHE_TTL_SEC
-            ]
-            for k in expired_keys:
-                _DISK_CACHE.pop(k, None)
-            if len(_DISK_CACHE) > MAX_DISK_CACHE_ENTRIES:
-                # Keep newest entries
-                newest = sorted(_DISK_CACHE.items(), key=lambda kv: float(kv[1].get("ts", 0)), reverse=True)
-                _DISK_CACHE.clear()
-                _DISK_CACHE.update(newest[:MAX_DISK_CACHE_ENTRIES])
             fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".mcache.", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(_DISK_CACHE, ensure_ascii=False, separators=(",", ":")))
+                    fh.write(serialized)
                 atomic_replace(tmp, METADATA_CACHE_FILE)
             finally:
                 if os.path.exists(tmp):
@@ -1691,16 +1696,13 @@ def lookup_musicbrainz_canonical_artist(artist_name: str) -> str | None:
     with _CACHE_LOCK:
         if key in _MB_ALIAS_CACHE:
             return _MB_ALIAS_CACHE[key]
-        # Respect MusicBrainz 1 req/sec etiquette safely across threads
+        # Reserve strictly spaced 1.05s slots so concurrent callers never burst MusicBrainz
         now_m = time.monotonic()
-        wait = 1.05 - (now_m - _LAST_MB_CALL)
-        if wait > 0:
-            _LAST_MB_CALL = now_m + min(wait, 1.05)
-        else:
-            _LAST_MB_CALL = now_m
-            wait = 0.0
+        slot = max(now_m, _LAST_MB_CALL + 1.05) if _LAST_MB_CALL > 0 else now_m
+        _LAST_MB_CALL = slot
+        wait = slot - now_m
     if wait > 0:
-        time.sleep(min(wait, 1.05))
+        time.sleep(wait)
 
     try:
         q = f'alias:"{artist_name}" OR artist:"{artist_name}"'
@@ -1873,7 +1875,7 @@ def _call_llm_json(
     user_text = json.dumps(user_payload, ensure_ascii=False)
 
     if provider == "ollama":
-        base = (ollama_url or "http://127.0.0.1:11434").rstrip("/")
+        base = _normalize_ollama_base_url(ollama_url)
         resp = _http_json(
             f"{base}/api/chat",
             method="POST",

@@ -177,6 +177,65 @@ class Pass3BackendPerfAndConcurrencyTests(unittest.TestCase):
         self.assertIsInstance(ai_mod._ITUNES_CACHE, ai_mod._LockedDict)
         self.assertIsInstance(ai_mod._GENIUS_CACHE, ai_mod._LockedDict)
 
+    def test_scan_does_not_clobber_concurrent_tag_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            music_dir = root / "Music"
+            music_dir.mkdir()
+            audio = music_dir / "track.m4a"
+            audio.write_bytes(b"v1-audio")
+            st1 = audio.stat()
+
+            index = idx_mod.LibraryIndex(db_path=root / "library.db")
+            base_row = {
+                "path": pu.normalize_path(audio),
+                "filename": audio.name,
+                "folder": pu.normalize_path(music_dir),
+                "ext": "m4a",
+                "spotify_compatible": True,
+                "title": "Old Title",
+                "artist": "Artist",
+                "album": "Album",
+                "album_artist": "Artist",
+                "genre": "",
+                "year": "2024",
+                "track_number": 1,
+                "disc_number": 1,
+                "comment": "",
+                "duration": 180.0,
+                "bitrate": 256,
+                "sample_rate": 44100,
+                "channels": 2,
+                "codec": "AAC",
+                "size": st1.st_size,
+                "mtime_ns": st1.st_mtime_ns,
+                "added_at": int(time.time()),
+                "has_artwork": False,
+            }
+            with index._lock, index._connect() as conn:
+                tid = index._upsert_track(conn, base_row)
+                conn.commit()
+                index._invalidate_cache()
+
+            def stale_probe_with_concurrent_edit(_p):
+                # While scan is probing old v1, simulate a concurrent tag edit writing v2!
+                audio.write_bytes(b"v2-audio-longer")
+                st2 = audio.stat()
+                fresh_row = dict(base_row)
+                fresh_row["title"] = "Fresh Edited Title"
+                fresh_row["size"] = st2.st_size
+                fresh_row["mtime_ns"] = st2.st_mtime_ns
+                with index._lock, index._connect() as conn:
+                    index._upsert_track(conn, fresh_row)
+                    conn.commit()
+                    index._invalidate_cache()
+                return dict(base_row)  # stale v1 probe result
+
+            with mock.patch.object(idx_mod, "probe_audio_file", side_effect=stale_probe_with_concurrent_edit):
+                index.scan_directories([str(music_dir)], force=True)
+
+            self.assertEqual(index.get_track(tid)["title"], "Fresh Edited Title")
+
 
 if __name__ == "__main__":
     unittest.main()
