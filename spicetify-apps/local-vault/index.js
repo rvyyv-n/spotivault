@@ -356,6 +356,7 @@ function LocalVaultApp() {
   }, [online, refreshLibrary]);
 
   const [pendingUrl, setPendingUrl] = React.useState(null);
+  const handleConsumePendingUrl = React.useCallback(() => setPendingUrl(null), []);
   React.useEffect(() => {
     if (online && window.__LOCAL_VAULT_PENDING_URL__) {
       const pending = window.__LOCAL_VAULT_PENDING_URL__;
@@ -1174,10 +1175,104 @@ function LocalVaultApp() {
     return list;
   }, [library.artists, queryLower, artistSort, artistSortDir]);
 
+  function handleShufflePlayCollection(tracksList, collectionKey = null) {
+    if (!tracksList?.length) return;
+    const shuffled = [...tracksList];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    handlePlayCollection(shuffled, { disableShuffle: false, collectionKey: collectionKey ? `${collectionKey}:shuffle` : null });
+  }
+
+  function renderEmptyState(kind = "tracks") {
+    const hasAnyTracks = (library.tracks || []).length > 0;
+    const hasActiveFilter = Boolean(search.trim() || (kind === "tracks" && trackFilter !== "all"));
+
+    if (!hasAnyTracks) {
+      return h(
+        "div",
+        { className: "lv-empty lv-empty-card" },
+        h("div", { className: "lv-empty-icon" }, h(Icon, { name: "music", size: 28 })),
+        h("div", { className: "lv-empty-title" }, "Your SpotiVault is empty"),
+        h(
+          "div",
+          { className: "lv-empty-sub" },
+          "Download tracks from YouTube, SoundCloud, Qobuz, Tidal, or Apple Music, or point SpotiVault at a local music folder."
+        ),
+        h(
+          "div",
+          { className: "lv-empty-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-primary",
+              disabled: !online,
+              onClick: () => navigateVault({ tab: "download" }),
+            },
+            h(Icon, { name: "plus", size: 14 }),
+            "Add Music"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn",
+              disabled: !online,
+              onClick: () => setShowSettings(true),
+            },
+            h(Icon, { name: "folder", size: 14 }),
+            "Watch Folder"
+          )
+        )
+      );
+    }
+
+    return h(
+      "div",
+      { className: "lv-empty lv-empty-card" },
+      h("div", { className: "lv-empty-icon" }, h(Icon, { name: "search", size: 24 })),
+      h(
+        "div",
+        { className: "lv-empty-title" },
+        hasActiveFilter ? "No matching music found" : `No ${kind} in this view`
+      ),
+      h(
+        "div",
+        { className: "lv-empty-sub" },
+        hasActiveFilter
+          ? `Nothing matches${search.trim() ? ` "${search.trim()}"` : ""}${kind === "tracks" && trackFilter !== "all" ? ` with the active filter` : ""}.`
+          : "Try adding more music or adjusting your view."
+      ),
+      hasActiveFilter &&
+        h(
+          "div",
+          { className: "lv-empty-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-btn lv-btn-soft",
+              onClick: () => {
+                setSearch("");
+                setSearchOpen(false);
+                if (kind === "tracks" && trackFilter !== "all") {
+                  navigateVault({ tab: "tracks", trackFilter: "all" }, { replace: true });
+                }
+              },
+            },
+            h(Icon, { name: "close", size: 13 }),
+            "Clear Filters"
+          )
+        )
+    );
+  }
+
   // Native Spotify-Style Track Table (# Play-on-hover, clickable columns, right-click & ... menus)
-  function renderTrackTable(tracksList, { sortable = true } = {}) {
+  function renderTrackTable(tracksList, { sortable = true, hideAlbumColumn = false } = {}) {
     if (!tracksList.length) {
-      return h("div", { className: "lv-empty" }, "No local tracks match this view.");
+      return renderEmptyState("tracks");
     }
 
     const showCheck = selectMode || selectedTrackIds.length > 0;
@@ -1191,7 +1286,7 @@ function LocalVaultApp() {
 
     return h(
       "div",
-      { className: "lv-track-table" },
+      { className: `lv-track-table ${hideAlbumColumn ? "lv-table-no-album" : ""}` },
       h(
         "div",
         { className: "lv-track-row lv-track-head" },
@@ -1221,14 +1316,15 @@ function LocalVaultApp() {
               sortArrow("title")
             )
           : h("span", null, "Title"),
-        sortable
-          ? h(
-              "button",
-              { className: `lv-col-sort lv-col-album ${sortBy === "album" ? "active" : ""}`, onClick: () => handleColumnSort("album") },
-              "Album",
-              sortArrow("album")
-            )
-          : h("span", { className: "lv-col-album" }, "Album"),
+        !hideAlbumColumn &&
+          (sortable
+            ? h(
+                "button",
+                { className: `lv-col-sort lv-col-album ${sortBy === "album" ? "active" : ""}`, onClick: () => handleColumnSort("album") },
+                "Album",
+                sortArrow("album")
+              )
+            : h("span", { className: "lv-col-album" }, "Album")),
         sortable
           ? h(
               "button",
@@ -1280,6 +1376,7 @@ function LocalVaultApp() {
           isImported: Boolean(spItem?.isImported),
           cloudImportAvailable,
           folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
+          hideAlbumColumn,
           uploadJob: uploadJobByTrackId.get(t.id) || null,
           isCurrent,
           isPlayingThis,
@@ -1318,11 +1415,16 @@ function LocalVaultApp() {
         h("button", { className: "lv-btn lv-btn-sm lv-btn-ghost", style: { marginBottom: 12 }, onClick: () => navigateVault({ tab: "albums" }) }, h(Icon, { name: "back", size: 14 }), "Albums"),
         h(
           "div",
-          { className: "lv-detail-hero" },
+          { className: "lv-detail-hero lv-detail-hero-tinted" },
+          album.artwork_url &&
+            h("div", {
+              className: "lv-hero-ambient",
+              style: { backgroundImage: `url("${API_BASE}${album.artwork_url}")` },
+            }),
           h("div", { className: "lv-detail-cover" }, h(SafeArt, { src: album.artwork_url ? `${API_BASE}${album.artwork_url}` : null, iconSize: 48 })),
           h(
             "div",
-            { style: { flex: 1, minWidth: 220 } },
+            { style: { flex: 1, minWidth: 220, position: "relative", zIndex: 1 } },
             h("div", { style: { fontSize: 12, fontWeight: 600, color: "var(--lv-subtext)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 } }, "Album"),
             h("h2", { style: { margin: "0 0 8px", fontSize: 32, fontWeight: 700, letterSpacing: "-0.03em" } }, album.name),
             h(
@@ -1330,7 +1432,8 @@ function LocalVaultApp() {
               { style: { fontSize: 14, color: "var(--lv-subtext)", marginBottom: 18, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
               h("button", { type: "button", className: "lv-link-btn", style: { fontWeight: 600, color: "var(--lv-text)" }, onClick: () => navigateToArtist(album.artist) }, album.artist),
               album.year ? `· ${album.year}` : null,
-              `· ${plural(album.track_count, "track")} · ${formatDuration(album.total_duration)}`
+              `· ${plural(album.track_count, "track")} · ${formatDuration(album.total_duration)}`,
+              album.formats?.length ? `· ${album.formats.join("/")}` : null
             ),
             h(
               "div",
@@ -1343,6 +1446,40 @@ function LocalVaultApp() {
                   onClick: () => handlePlayCollection(albumTracks, { disableShuffle: true, collectionKey: `album:${album.id}` }),
                 },
                 h(Icon, { name: isCollectionPlaying(albumTracks, `album:${album.id}`) && nowPlaying.isPlaying ? "pause" : "play", size: 20 })
+              ),
+              albumTracks.length > 1 &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-glass-icon-btn",
+                    title: "Shuffle Album",
+                    onClick: () => handleShufflePlayCollection(albumTracks, `album:${album.id}`),
+                  },
+                  h(Icon, { name: "shuffle", size: 15 })
+                ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-glass-icon-btn",
+                  title: "Edit Album Tags & Cover",
+                  onClick: () => setEditingTracks({ mode: "batch", tracks: albumTracks }),
+                },
+                h(Icon, { name: "edit", size: 15 })
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-glass-icon-btn",
+                  title: "Add Album to Playlist",
+                  onClick: (e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setContextMenu({ tracks: albumTracks, x: r.left, y: r.bottom + 6, contextTracks: albumTracks });
+                  },
+                },
+                h(Icon, { name: "playlistAdd", size: 15 })
               ),
               nonNativeTracks.length > 0 &&
                 h(
@@ -1417,13 +1554,13 @@ function LocalVaultApp() {
               )
             )
           ),
-        renderTrackTable(albumTracks, { sortable: false })
+        renderTrackTable(albumTracks, { sortable: false, hideAlbumColumn: true })
       );
     }
 
     const effectiveAlbumView = albumView === "singles" || (!filteredAlbums.length && filteredSingles.length > 0) ? "singles" : "albums";
     if (!filteredAlbums.length && !filteredSingles.length) {
-      return h("div", { className: "lv-empty" }, "No local albums or singles found yet.");
+      return renderEmptyState("albums");
     }
 
     const albumMergeSuggestions = library.album_merge_suggestions || [];
@@ -1470,7 +1607,13 @@ function LocalVaultApp() {
                   },
                 }),
                 h("div", { className: "lv-card-title" }, alb.name),
-                h("div", { className: "lv-card-sub" }, `${alb.artist}${alb.year ? ` · ${alb.year}` : ""}`)
+                h("div", { className: "lv-card-sub" }, `${alb.artist}${alb.year ? ` · ${alb.year}` : ""}`),
+                h(
+                  "div",
+                  { className: "lv-card-meta" },
+                  !alb.all_spotify_compatible && h("span", { className: "lv-fmt-dot lossless", title: "Contains non-Spotify tracks" }),
+                  `${plural(alb.track_count, "track")}${alb.formats?.length ? ` · ${alb.formats.slice(0, 2).join("/")}` : ""}`
+                )
               )
             )
           )
@@ -1510,7 +1653,12 @@ function LocalVaultApp() {
         h("button", { className: "lv-btn lv-btn-sm lv-btn-ghost", style: { marginBottom: 12 }, onClick: () => navigateVault({ tab: "artists" }) }, h(Icon, { name: "back", size: 14 }), "Artists"),
         h(
           "div",
-          { className: "lv-detail-hero" },
+          { className: "lv-detail-hero lv-detail-hero-tinted" },
+          (artist.portrait_url || artist.artwork_url) &&
+            h("div", {
+              className: "lv-hero-ambient",
+              style: { backgroundImage: `url("${API_BASE}${artist.portrait_url || artist.artwork_url}")` },
+            }),
           h(
             "div",
             {
@@ -1528,7 +1676,7 @@ function LocalVaultApp() {
           ),
           h(
             "div",
-            { style: { flex: 1, minWidth: 220 } },
+            { style: { flex: 1, minWidth: 220, position: "relative", zIndex: 1 } },
             h("div", { style: { fontSize: 12, fontWeight: 600, color: "var(--lv-subtext)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 } }, "Artist"),
             h("h2", { style: { margin: "0 0 8px", fontSize: 34, fontWeight: 700, letterSpacing: "-0.03em" } }, artist.name),
             h(
@@ -1538,7 +1686,7 @@ function LocalVaultApp() {
             ),
             h(
               "div",
-              { style: { display: "flex", gap: 10, alignItems: "center" } },
+              { style: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" } },
               h(
                 "button",
                 {
@@ -1547,6 +1695,27 @@ function LocalVaultApp() {
                   onClick: () => handlePlayCollection(artistTracks, { collectionKey: `artist:${artist.id}` }),
                 },
                 h(Icon, { name: isCollectionPlaying(artistTracks, `artist:${artist.id}`) && nowPlaying.isPlaying ? "pause" : "play", size: 20 })
+              ),
+              artistTracks.length > 1 &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-glass-icon-btn",
+                    title: "Shuffle Artist",
+                    onClick: () => handleShufflePlayCollection(artistTracks, `artist:${artist.id}`),
+                  },
+                  h(Icon, { name: "shuffle", size: 15 })
+                ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-glass-icon-btn",
+                  title: "Edit All Artist Tracks",
+                  onClick: () => setEditingTracks({ mode: "batch", tracks: artistTracks }),
+                },
+                h(Icon, { name: "edit", size: 15 })
               ),
               h(OverflowMenu, {
                 align: "left",
@@ -1603,7 +1772,14 @@ function LocalVaultApp() {
                     },
                   }),
                   h("div", { className: "lv-card-title" }, alb.name),
-                  h("div", { className: "lv-card-sub" }, `${plural(alb.track_count, "track")}${alb.year ? ` · ${alb.year}` : ""}`)
+                  h("div", { className: "lv-card-sub" }, `${plural(alb.track_count, "track")}${alb.year ? ` · ${alb.year}` : ""}`),
+                  alb.formats?.length > 0 &&
+                    h(
+                      "div",
+                      { className: "lv-card-meta" },
+                      !alb.all_spotify_compatible && h("span", { className: "lv-fmt-dot lossless" }),
+                      alb.formats.slice(0, 2).join("/")
+                    )
                 )
               )
             )
@@ -1613,7 +1789,7 @@ function LocalVaultApp() {
       );
     }
 
-    if (!filteredArtists.length) return h("div", { className: "lv-empty" }, "No local artists indexed yet.");
+    if (!filteredArtists.length) return renderEmptyState("artists");
 
     const mergeSuggestions = library.artist_merge_suggestions || [];
 
@@ -2317,22 +2493,18 @@ function LocalVaultApp() {
         )
       ),
 
-    h(
-      "div",
-      { style: { display: tab === "download" ? undefined : "none" } },
-      h(AddMusicView, {
-        online,
-        isActive: tab === "download",
-        config,
-        library,
-        jobs,
-        setJobs,
-        pendingUrl,
-        onConsumePendingUrl: () => setPendingUrl(null),
-        navigateVault,
-        refreshLibrary,
-      })
-    ),
+    h(AddMusicView, {
+      online,
+      isActive: tab === "download",
+      config,
+      library,
+      jobs,
+      setJobs,
+      pendingUrl,
+      onConsumePendingUrl: handleConsumePendingUrl,
+      navigateVault,
+      refreshLibrary,
+    }),
     tab === "albums" && renderAlbumsTab(),
     tab === "artists" && renderArtistsTab(),
     tab === "tracks" && renderTracksTab(),

@@ -133,21 +133,19 @@ function AddMusicView({
 
   const artistOptionsForProbe = React.useMemo(
     () =>
-      (library.artists || []).map((a) => ({
-        value: a.name,
-        label: a.name,
-        sub: plural(a.track_count, "track"),
-      })),
+      (library.artists || [])
+        .filter((a) => a.name && a.name !== "Unknown Artist")
+        .map((a) => ({ value: a.name, artworkUrl: a.portrait_url || a.artwork_url, meta: plural(a.track_count, "track") })),
     [library.artists]
   );
 
   const albumOptionsForProbe = React.useMemo(
-    () =>
-      (library.albums || []).map((a) => ({
-        value: a.name,
-        label: a.name,
-        sub: a.artist,
-      })),
+    () => [
+      { value: "Single", sub: "Standalone track (not shown as an album)", artworkUrl: null, meta: "Single" },
+      ...(library.albums || [])
+        .filter((a) => a.name && !["unknown album", "singles", "single"].includes(a.name.trim().toLowerCase()))
+        .map((a) => ({ value: a.name, sub: a.artist, artworkUrl: a.artwork_url, meta: plural(a.track_count, "track") })),
+    ],
     [library.albums]
   );
 
@@ -2066,5 +2064,6 @@ function AddMusicView({
     );
   }
 
+  if (!isActive) return null;
   return renderDownloadTab();
 }

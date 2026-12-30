@@ -160,13 +160,47 @@ function testSpicetifyModularBundle() {
 
   const fileNames = ["index.js", ...manifest.subfiles];
   const parts = [];
+  const topDecls = new Map();
   for (const fname of fileNames) {
     const fullPath = path.join(appDir, fname);
     assert.ok(fs.existsSync(fullPath), `Missing CustomApp subfile: ${fname}`);
     const content = fs.readFileSync(fullPath, "utf8");
     // Individual syntax check via vm.Script
     new vm.Script(content, { filename: fname });
+    // Enforce zero duplicate top-level declarations (including hoisted functions) and no webpack (e,t,n) clashes
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/);
+      if (!m) continue;
+      const ident = m[1];
+      assert.ok(!["e", "t", "n"].includes(ident), `Webpack parameter collision "${ident}" in ${fname}:${i + 1}`);
+      assert.ok(!topDecls.has(ident), `Duplicate top-level declaration "${ident}" in ${fname}:${i + 1} (first in ${topDecls.get(ident)})`);
+      topDecls.set(ident, `${fname}:${i + 1}`);
+    }
     parts.push(content);
+  }
+
+  for (const requiredSymbol of [
+    "render",
+    "LocalVaultApp",
+    "AddMusicView",
+    "PreviewMiniPlayer",
+    "TrackContextMenu",
+    "TagEditorModal",
+    "AiCleanupModal",
+    "ArtistPhotoModal",
+    "ArtistMergeModal",
+    "SettingsModal",
+    "getTrackRowComponent",
+    "api",
+    "notify",
+    "loadSpotifyLocalIndex",
+    "playInSpotifyContext",
+    "parseLocalVaultRoute",
+    "buildLocalVaultUrl",
+    "normKey",
+  ]) {
+    assert.ok(topDecls.has(requiredSymbol), `Missing required cross-file top-level symbol: ${requiredSymbol}`);
   }
 
   // Simulate Spicetify's exact RefreshApps webpack wrapper:
@@ -508,8 +542,9 @@ async function testQuickDropKeyboardAndMediaKeySkip() {
 // ---------------------------------------------------------------------------
 function testUnicodeNormKeyAndWindowsPaths() {
   const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const manifest = JSON.parse(fs.readFileSync(path.join(appDir, "manifest.json"), "utf8"));
   const src = fs.readFileSync(path.join(appDir, "api-and-spotify.js"), "utf8");
-  const allSrc = ["index.js", "api-and-spotify.js", "ui-primitives.js", "modals.js", "add-music.js"]
+  const allSrc = ["index.js", ...(manifest.subfiles || [])]
     .map((f) => fs.readFileSync(path.join(appDir, f), "utf8"))
     .join("\n");
   const startIdx = src.indexOf("function normKey(");

@@ -1310,6 +1310,7 @@ function getTrackRowComponent() {
     isImported,
     cloudImportAvailable = true,
     folderMissingInSpotify = false,
+    hideAlbumColumn = false,
     uploadJob,
     isCurrent,
     isPlayingThis,
@@ -1425,27 +1426,28 @@ function getTrackRowComponent() {
         )
       ),
 
-      // Column 3: Clickable Album (or plain "Single" for loose singles)
-      h(
-        "div",
-        { className: "lv-col-album lv-truncate", style: { fontSize: 13, color: "var(--lv-subtext)" } },
-        t.album && !["unknown album", "singles", "single"].includes(t.album.trim().toLowerCase())
-          ? h(
-              "button",
-              {
-                type: "button",
-                className: "lv-link-btn",
-                onClick: (e) => {
-                  e.stopPropagation();
-                  actionsRef.current.goAlbum(t.album, t.primary_artist);
+      // Column 3: Clickable Album (hidden inside album detail views)
+      !hideAlbumColumn &&
+        h(
+          "div",
+          { className: "lv-col-album lv-truncate", style: { fontSize: 13, color: "var(--lv-subtext)" } },
+          t.album && !["unknown album", "singles", "single"].includes(t.album.trim().toLowerCase())
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "lv-link-btn",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    actionsRef.current.goAlbum(t.album, t.primary_artist);
+                  },
                 },
-              },
-              t.album
-            )
-          : t.album && ["singles", "single"].includes(t.album.trim().toLowerCase())
-          ? "Single"
-          : "Unknown Album"
-      ),
+                t.album
+              )
+            : t.album && ["singles", "single"].includes(t.album.trim().toLowerCase())
+            ? "Single"
+            : "Unknown Album"
+        ),
 
       // Column 4: Spotify Cloud Imported Library status OR Smart Playback Readiness fallback
       h(

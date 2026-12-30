@@ -1557,6 +1557,9 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
   const [embedArt, setEmbedArt] = React.useState(config?.embed_artwork !== false);
   const [cleanTitles, setCleanTitles] = React.useState(config?.clean_titles !== false);
   const [deduplicatePairs, setDeduplicatePairs] = React.useState(config?.deduplicate_lossless_pairs !== false);
+  const [foldSingleTrackAlbums, setFoldSingleTrackAlbums] = React.useState(Boolean(config?.fold_single_track_albums));
+  const [normalizeLufs, setNormalizeLufs] = React.useState(Boolean(config?.normalize_lufs));
+  const [activeTab, setActiveTab] = React.useState("folders"); // folders | downloads | ai | storage
 
   // YouTube / yt-dlp cookies settings
   const [ytCookiesMode, setYtCookiesMode] = React.useState(config?.yt_cookies_mode || "none");
@@ -1733,6 +1736,8 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
           embed_artwork: embedArt,
           clean_titles: cleanTitles,
           deduplicate_lossless_pairs: deduplicatePairs,
+          fold_single_track_albums: foldSingleTrackAlbums,
+          normalize_lufs: normalizeLufs,
           yt_cookies_mode: ytCookiesMode,
           yt_cookies_browser: ytCookiesMode === "browser" ? ytCookiesBrowser : "",
           yt_cookies_file: ytCookiesMode === "file" ? ytCookiesFile.trim() : "",
@@ -1811,6 +1816,13 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
   const needsKey = ["auto", "groq", "openrouter", "gemini"].includes(aiProvider);
   const showOllama = ["auto", "ollama"].includes(aiProvider);
 
+  const settingsTabs = [
+    { id: "folders", label: "Folders" },
+    { id: "downloads", label: "Downloads & Cookies" },
+    { id: "ai", label: "AI & Tagging" },
+    { id: "storage", label: "Storage" },
+  ];
+
   return h(
     Portal,
     null,
@@ -1819,269 +1831,337 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
       { className: "lv-modal-backdrop", onClick: (e) => e.target === e.currentTarget && onClose() },
       h(
         "div",
-        { className: "lv-sheet lv-modal" },
+        { className: "lv-sheet lv-modal lv-settings-modal" },
+        // Fixed Header + Segmented Tabs
         h(
           "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 } },
-          h("h2", { style: { margin: 0, fontSize: 19 } }, "Settings"),
-          h("button", { className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
-        ),
-
-        h(
-          "div",
-          { className: "lv-field", style: { marginBottom: 14 } },
-          h("label", null, "Download & Spotify Local Files Folder"),
+          { className: "lv-settings-header" },
           h(
             "div",
-            { style: { display: "flex", gap: 8 } },
-            h("input", { className: "lv-input", value: downloadDir, onChange: (e) => setDownloadDir(e.target.value) }),
-            h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickPrimaryFolder }, picking === "download" ? "Opening…" : "Choose…")
-          )
-        ),
-        h(
-          "div",
-          { className: "lv-field", style: { marginBottom: 14 } },
-          h("label", null, "Spotify-Ready M4A Conversion Folder (Optional Override)"),
-          h(
-            "div",
-            { style: { display: "flex", gap: 8 } },
-            h("input", {
-              className: "lv-input",
-              placeholder: `Default: ${downloadDir || "<Download Folder>"}${osLabels?.pathSep || "/"}<Artist>${osLabels?.pathSep || "/"}<Album>`,
-              value: spotifyReadyDir,
-              onChange: (e) => setSpotifyReadyDir(e.target.value),
-            }),
-            h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickSpotifyReadyFolder }, picking === "ready" ? "Opening…" : "Choose…"),
-            spotifyReadyDir &&
-              h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: () => setSpotifyReadyDir("") }, "Default")
+            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
+            h("h2", { style: { margin: 0, fontSize: 19 } }, "Settings"),
+            h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
           ),
           h(
             "div",
-            { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 4 } },
-            "Converted M4A/MP3 copies save here as <Artist>/<Album>/ so archival FLACs stay untouched."
-          ),
-          h(
-            "label",
-            { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 8, fontSize: 12.5, cursor: "pointer" } },
-            h("input", {
-              type: "checkbox",
-              checked: deduplicatePairs,
-              onChange: (e) => setDeduplicatePairs(e.target.checked),
-            }),
-            "Collapse matching FLAC + M4A pairs into one entry (syncs tag & cover edits to both files)"
-          )
-        ),
-        h(
-          "div",
-          { className: "lv-field", style: { marginBottom: 14 } },
-          h(
-            "div",
-            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 } },
-            h("label", { style: { margin: 0 } }, "Watched Folders (auto-scanned recursively)"),
-            h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: Boolean(picking), onClick: addWatchedFolder }, picking === "watched" ? "Opening…" : "+ Browse…")
-          ),
-          h(
-            "div",
-            { style: { display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 } },
-            watchedDirs.map((dir) =>
+            { className: "lv-seg-tabs", role: "tablist" },
+            settingsTabs.map((st) =>
               h(
-                "div",
+                "button",
                 {
-                  key: dir,
-                  style: {
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    padding: "7px 11px",
-                    borderRadius: 9,
-                    background: "var(--lv-surface)",
-                    fontSize: 12.5,
-                  },
+                  key: st.id,
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": activeTab === st.id,
+                  className: `lv-seg-tab ${activeTab === st.id ? "active" : ""}`,
+                  onClick: () => setActiveTab(st.id),
                 },
-                h("span", { className: "lv-truncate" }, dir),
-                watchedDirs.length > 1 &&
-                  h("button", { type: "button", className: "lv-btn lv-btn-sm lv-btn-ghost lv-btn-danger", onClick: () => setWatchedDirs(watchedDirs.filter((d) => !pathsEqual(d, dir))) }, "Remove")
+                st.label
               )
             )
-          ),
-          h(
-            "div",
-            { style: { display: "flex", gap: 8 } },
-            h("input", {
-              className: "lv-input",
-              placeholder: "Or paste a folder path to watch (e.g. E:\\Rayan\\Music)…",
-              value: manualWatchedDir,
-              onChange: (e) => setManualWatchedDir(e.target.value),
-              onKeyDown: (e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addManualWatchedFolder();
-                }
-              },
-            }),
-            h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: !manualWatchedDir.trim(), onClick: addManualWatchedFolder }, "Add")
-          )
-        ),
-        h(
-          "div",
-          { className: "lv-field", style: { marginBottom: 16 } },
-          h("label", null, "Default Download Format"),
-          h(GlassSelect, { value: defaultFormat, options: formatChoices, onChange: setDefaultFormat })
-        ),
-
-        // YouTube & Browser Cookies Section
-        h(
-          "div",
-          { style: { paddingTop: 16, marginTop: 16, borderTop: "1px solid var(--lv-hairline)", marginBottom: 16 } },
-          h("div", { style: { fontSize: 14, fontWeight: 600, marginBottom: 10 } }, "YouTube Cookies (Sign-In / Anti-Bot Fix)"),
-          h(
-            "div",
-            { className: "lv-field", style: { marginBottom: 10 } },
-            h("label", null, "Cookie Source"),
-            h(GlassSelect, { value: ytCookiesMode, options: cookieModeChoices, onChange: setYtCookiesMode })
-          ),
-          ytCookiesMode === "browser" &&
-            h(
-              "div",
-              { className: "lv-field", style: { marginBottom: 6 } },
-              h("label", null, "Browser"),
-              h(GlassSelect, { value: ytCookiesBrowser, options: cookieBrowserChoices, onChange: setYtCookiesBrowser }),
-              h(
-                "div",
-                { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 5 } },
-                "On Windows, Chrome & Edge lock their cookie store — Firefox or an exported cookies.txt file works most reliably."
-              )
-            ),
-          ytCookiesMode === "file" &&
-            h(
-              "div",
-              { className: "lv-field", style: { marginBottom: 6 } },
-              h("label", null, "Netscape cookies.txt Path"),
-              h(
-                "div",
-                { style: { display: "flex", gap: 8 } },
-                h("input", {
-                  className: "lv-input",
-                  placeholder: "Path to exported YouTube cookies.txt",
-                  value: ytCookiesFile,
-                  onChange: (e) => setYtCookiesFile(e.target.value),
-                }),
-                h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickCookiesFile }, picking === "cookies" ? "Opening…" : "Choose…")
-              )
-            )
-        ),
-
-        // AI Metadata Assistant Section
-        h(
-          "div",
-          { style: { paddingTop: 16, marginTop: 16, borderTop: "1px solid var(--lv-hairline)", marginBottom: 16 } },
-          h("div", { style: { fontSize: 14, fontWeight: 600, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "sparkles", size: 15 }), "AI Metadata & Tagging Assistant"),
-          h(
-            "div",
-            { className: "lv-field", style: { marginBottom: 12 } },
-            h("label", null, "AI Provider"),
-            h(GlassSelect, { value: aiProvider, options: aiChoices, onChange: setAiProvider })
-          ),
-          needsKey &&
-            h(
-              "div",
-              { className: "lv-field", style: { marginBottom: 12 } },
-              h("label", null, "Free API Key (Groq gsk_… / OpenRouter sk-or-… / Gemini AIza…)"),
-              h("input", {
-                className: "lv-input",
-                type: "password",
-                placeholder: "Optional — free key from console.groq.com, openrouter.ai, or aistudio.google.com",
-                value: aiApiKey,
-                onChange: (e) => setAiApiKey(e.target.value),
-              })
-            ),
-          showOllama &&
-            h(
-              "div",
-              { className: "lv-form-grid", style: { marginBottom: 12 } },
-              h(
-                "div",
-                { className: "lv-field" },
-                h("label", null, "Ollama Local URL"),
-                h("input", { className: "lv-input", value: ollamaUrl, onChange: (e) => setOllamaUrl(e.target.value) })
-              ),
-              h(
-                "div",
-                { className: "lv-field" },
-                h("label", null, aiStatus?.ollama_models?.length ? `Model (${aiStatus.ollama_models.length} local detected)` : "Model Override (Optional)"),
-                h("input", {
-                  className: "lv-input",
-                  placeholder: aiStatus?.ollama_models?.[0] || "Blank = smart default",
-                  value: aiModel,
-                  onChange: (e) => setAiModel(e.target.value),
-                })
-              )
-            ),
-          !showOllama &&
-            aiProvider !== "none" &&
-            h(
-              "div",
-              { className: "lv-field", style: { marginBottom: 12 } },
-              h("label", null, "Model Override (Optional)"),
-              h("input", { className: "lv-input", placeholder: "Leave blank for recommended default", value: aiModel, onChange: (e) => setAiModel(e.target.value) })
-            ),
-          h(
-            "div",
-            { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 } },
-            h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: testingAi, onClick: handleTestAi }, testingAi ? "Testing…" : "Test AI Connection"),
-            testMsg &&
-              h("span", { style: { fontSize: 12, color: testMsg.startsWith("Error") ? "var(--lv-danger)" : "var(--lv-success)" } }, testMsg)
           )
         ),
 
+        // Scrollable Tab Body (auto-hidden scrollbars)
         h(
           "div",
-          { style: { display: "flex", flexDirection: "column", gap: 9, marginBottom: 18, fontSize: 13 } },
-          h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: autoFetchArt, onChange: (e) => setAutoFetchArt(e.target.checked) }), "Auto-fetch ranked cover art during AI cleanup (Genius · iTunes · Deezer)"),
-          h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: preserveVersionTags, onChange: (e) => setPreserveVersionTags(e.target.checked) }), "Keep version & live tags like [V3] / (Live) during AI cleanup"),
-          h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: organize, onChange: (e) => setOrganize(e.target.checked) }), "Organize downloads into Artist / Album folders"),
-          h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: embedArt, onChange: (e) => setEmbedArt(e.target.checked) }), "Square-crop & embed cover artwork on download"),
-          h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: cleanTitles, onChange: (e) => setCleanTitles(e.target.checked) }), "Clean YouTube title tags like (Official Video)")
-        ),
-
-        // Storage & Cache Maintenance Section
-        storageStats &&
-          h(
-            "div",
-            { style: { paddingTop: 14, marginTop: 4, borderTop: "1px solid var(--lv-hairline)", marginBottom: 16 } },
+          { className: "lv-settings-body" },
+          activeTab === "folders" &&
             h(
-              "div",
-              { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" } },
+              React.Fragment,
+              null,
               h(
                 "div",
-                null,
-                h("div", { style: { fontSize: 13.5, fontWeight: 600 } }, `Plugin Storage · ${formatSize(storageStats.total_companion_bytes)}`),
+                { className: "lv-field", style: { marginBottom: 14 } },
+                h("label", null, "Download & Spotify Local Files Folder"),
                 h(
                   "div",
-                  { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 2 } },
-                  `Index DB ${formatSize(storageStats.database?.bytes)} · Art Cache ${formatSize(storageStats.art_cache?.bytes)} (${storageStats.art_cache?.files || 0}) · AI Cache ${formatSize(storageStats.metadata_cache?.bytes)} · Logs ${formatSize(storageStats.logs?.bytes)}`
+                  { style: { display: "flex", gap: 8 } },
+                  h("input", { className: "lv-input", value: downloadDir, onChange: (e) => setDownloadDir(e.target.value) }),
+                  h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickPrimaryFolder }, picking === "download" ? "Opening…" : "Choose…")
                 )
               ),
               h(
-                "button",
-                { type: "button", className: "lv-btn lv-btn-sm", disabled: cleaningStorage, onClick: handleCleanupStorage },
-                cleaningStorage ? "Optimizing…" : "Optimize & Clean"
+                "div",
+                { className: "lv-field", style: { marginBottom: 14 } },
+                h("label", null, "Spotify-Ready M4A Conversion Folder (Optional Override)"),
+                h(
+                  "div",
+                  { style: { display: "flex", gap: 8 } },
+                  h("input", {
+                    className: "lv-input",
+                    placeholder: `Default: ${downloadDir || "<Download Folder>"}${osLabels?.pathSep || "/"}<Artist>${osLabels?.pathSep || "/"}<Album>`,
+                    value: spotifyReadyDir,
+                    onChange: (e) => setSpotifyReadyDir(e.target.value),
+                  }),
+                  h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickSpotifyReadyFolder }, picking === "ready" ? "Opening…" : "Choose…"),
+                  spotifyReadyDir &&
+                    h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: () => setSpotifyReadyDir("") }, "Default")
+                ),
+                h(
+                  "div",
+                  { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 4 } },
+                  "Converted M4A/MP3 copies save here as <Artist>/<Album>/ so archival FLACs stay untouched."
+                )
+              ),
+              h(
+                "div",
+                { className: "lv-field", style: { marginBottom: 14 } },
+                h(
+                  "div",
+                  { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 } },
+                  h("label", { style: { margin: 0 } }, "Watched Folders (auto-scanned recursively)"),
+                  h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: Boolean(picking), onClick: addWatchedFolder }, picking === "watched" ? "Opening…" : "+ Browse…")
+                ),
+                h(
+                  "div",
+                  { style: { display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 } },
+                  watchedDirs.map((dir) =>
+                    h(
+                      "div",
+                      {
+                        key: dir,
+                        style: {
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "7px 11px",
+                          borderRadius: 9,
+                          background: "var(--lv-surface)",
+                          fontSize: 12.5,
+                        },
+                      },
+                      h("span", { className: "lv-truncate" }, dir),
+                      watchedDirs.length > 1 &&
+                        h("button", { type: "button", className: "lv-btn lv-btn-sm lv-btn-ghost lv-btn-danger", onClick: () => setWatchedDirs(watchedDirs.filter((d) => !pathsEqual(d, dir))) }, "Remove")
+                    )
+                  )
+                ),
+                h(
+                  "div",
+                  { style: { display: "flex", gap: 8 } },
+                  h("input", {
+                    className: "lv-input",
+                    placeholder: "Or paste a folder path to watch…",
+                    value: manualWatchedDir,
+                    onChange: (e) => setManualWatchedDir(e.target.value),
+                    onKeyDown: (e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addManualWatchedFolder();
+                      }
+                    },
+                  }),
+                  h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: !manualWatchedDir.trim(), onClick: addManualWatchedFolder }, "Add")
+                )
+              ),
+              h(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 9, paddingTop: 10, borderTop: "1px solid var(--lv-hairline)", fontSize: 13 } },
+                h(
+                  "label",
+                  { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } },
+                  h("input", { type: "checkbox", checked: deduplicatePairs, onChange: (e) => setDeduplicatePairs(e.target.checked) }),
+                  "Collapse matching FLAC + M4A pairs into one entry (syncs tag & cover edits to both files)"
+                ),
+                h(
+                  "label",
+                  { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } },
+                  h("input", { type: "checkbox", checked: foldSingleTrackAlbums, onChange: (e) => setFoldSingleTrackAlbums(e.target.checked) }),
+                  "Fold 1-track self-titled files into Singles instead of creating single-track album cards"
+                )
               )
             ),
-            cleanMsg &&
-              h("div", { style: { fontSize: 11.5, marginTop: 6, color: cleanMsg.startsWith("Error") ? "var(--lv-danger)" : "var(--lv-success)" } }, cleanMsg)
-          ),
 
+          activeTab === "downloads" &&
+            h(
+              React.Fragment,
+              null,
+              h(
+                "div",
+                { className: "lv-field", style: { marginBottom: 14 } },
+                h("label", null, "Default Download Format"),
+                h(GlassSelect, { value: defaultFormat, options: formatChoices, onChange: setDefaultFormat })
+              ),
+              h(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 9, marginBottom: 16, fontSize: 13 } },
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: organize, onChange: (e) => setOrganize(e.target.checked) }), "Organize downloads into Artist / Album folders"),
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: embedArt, onChange: (e) => setEmbedArt(e.target.checked) }), "Square-crop & embed cover artwork on download"),
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: cleanTitles, onChange: (e) => setCleanTitles(e.target.checked) }), "Clean YouTube title tags like (Official Video)"),
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: normalizeLufs, onChange: (e) => setNormalizeLufs(e.target.checked) }), "Normalize audio loudness to -14 LUFS on download & conversion (matches Spotify volume)")
+              ),
+              h(
+                "div",
+                { style: { paddingTop: 14, borderTop: "1px solid var(--lv-hairline)" } },
+                h("div", { style: { fontSize: 14, fontWeight: 600, marginBottom: 10 } }, "YouTube Cookies (Sign-In / Anti-Bot Fix)"),
+                h(
+                  "div",
+                  { className: "lv-field", style: { marginBottom: 10 } },
+                  h("label", null, "Cookie Source"),
+                  h(GlassSelect, { value: ytCookiesMode, options: cookieModeChoices, onChange: setYtCookiesMode })
+                ),
+                ytCookiesMode === "browser" &&
+                  h(
+                    "div",
+                    { className: "lv-field", style: { marginBottom: 6 } },
+                    h("label", null, "Browser"),
+                    h(GlassSelect, { value: ytCookiesBrowser, options: cookieBrowserChoices, onChange: setYtCookiesBrowser }),
+                    h(
+                      "div",
+                      { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 5 } },
+                      "On Windows, Chrome & Edge lock their cookie store — Firefox or an exported cookies.txt file works most reliably."
+                    )
+                  ),
+                ytCookiesMode === "file" &&
+                  h(
+                    "div",
+                    { className: "lv-field", style: { marginBottom: 6 } },
+                    h("label", null, "Netscape cookies.txt Path"),
+                    h(
+                      "div",
+                      { style: { display: "flex", gap: 8 } },
+                      h("input", {
+                        className: "lv-input",
+                        placeholder: "Path to exported YouTube cookies.txt",
+                        value: ytCookiesFile,
+                        onChange: (e) => setYtCookiesFile(e.target.value),
+                      }),
+                      h("button", { type: "button", className: "lv-btn", disabled: Boolean(picking), onClick: pickCookiesFile }, picking === "cookies" ? "Opening…" : "Choose…")
+                    )
+                  )
+              )
+            ),
+
+          activeTab === "ai" &&
+            h(
+              React.Fragment,
+              null,
+              h("div", { style: { fontSize: 14, fontWeight: 600, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 } }, h(Icon, { name: "sparkles", size: 15 }), "AI Metadata & Tagging Assistant"),
+              h(
+                "div",
+                { className: "lv-field", style: { marginBottom: 12 } },
+                h("label", null, "AI Provider"),
+                h(GlassSelect, { value: aiProvider, options: aiChoices, onChange: setAiProvider })
+              ),
+              needsKey &&
+                h(
+                  "div",
+                  { className: "lv-field", style: { marginBottom: 12 } },
+                  h("label", null, "Free API Key (Groq gsk_… / OpenRouter sk-or-… / Gemini AIza…)"),
+                  h("input", {
+                    className: "lv-input",
+                    type: "password",
+                    placeholder: "Optional — free key from console.groq.com, openrouter.ai, or aistudio.google.com",
+                    value: aiApiKey,
+                    onChange: (e) => setAiApiKey(e.target.value),
+                  })
+                ),
+              showOllama &&
+                h(
+                  "div",
+                  { className: "lv-form-grid", style: { marginBottom: 12 } },
+                  h(
+                    "div",
+                    { className: "lv-field" },
+                    h("label", null, "Ollama Local URL"),
+                    h("input", { className: "lv-input", value: ollamaUrl, onChange: (e) => setOllamaUrl(e.target.value) })
+                  ),
+                  h(
+                    "div",
+                    { className: "lv-field" },
+                    h("label", null, aiStatus?.ollama_models?.length ? `Model (${aiStatus.ollama_models.length} local detected)` : "Model Override (Optional)"),
+                    h("input", {
+                      className: "lv-input",
+                      placeholder: aiStatus?.ollama_models?.[0] || "Blank = smart default",
+                      value: aiModel,
+                      onChange: (e) => setAiModel(e.target.value),
+                    })
+                  )
+                ),
+              !showOllama &&
+                aiProvider !== "none" &&
+                h(
+                  "div",
+                  { className: "lv-field", style: { marginBottom: 12 } },
+                  h("label", null, "Model Override (Optional)"),
+                  h("input", { className: "lv-input", placeholder: "Leave blank for recommended default", value: aiModel, onChange: (e) => setAiModel(e.target.value) })
+                ),
+              h(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 } },
+                h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: testingAi, onClick: handleTestAi }, testingAi ? "Testing…" : "Test AI Connection"),
+                testMsg &&
+                  h("span", { style: { fontSize: 12, color: testMsg.startsWith("Error") ? "var(--lv-danger)" : "var(--lv-success)" } }, testMsg)
+              ),
+              h(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 9, paddingTop: 12, borderTop: "1px solid var(--lv-hairline)", fontSize: 13 } },
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: autoFetchArt, onChange: (e) => setAutoFetchArt(e.target.checked) }), "Auto-fetch ranked cover art during AI cleanup (Genius · iTunes · Deezer)"),
+                h("label", { style: { display: "flex", alignItems: "center", gap: 9, cursor: "pointer" } }, h("input", { type: "checkbox", checked: preserveVersionTags, onChange: (e) => setPreserveVersionTags(e.target.checked) }), "Keep version & live tags like [V3] / (Live) during AI cleanup")
+              )
+            ),
+
+          activeTab === "storage" &&
+            h(
+              React.Fragment,
+              null,
+              storageStats
+                ? h(
+                    "div",
+                    { style: { display: "flex", flexDirection: "column", gap: 14 } },
+                    h(
+                      "div",
+                      { className: "lv-stats-grid", style: { marginBottom: 0 } },
+                      h("div", { className: "lv-stat-card" }, h("div", { className: "lv-stat-val", style: { fontSize: 18 } }, formatSize(storageStats.total_companion_bytes)), h("div", { className: "lv-stat-label" }, "Companion Total")),
+                      h("div", { className: "lv-stat-card" }, h("div", { className: "lv-stat-val", style: { fontSize: 18 } }, formatSize(storageStats.database?.bytes)), h("div", { className: "lv-stat-label" }, "Index DB")),
+                      h("div", { className: "lv-stat-card" }, h("div", { className: "lv-stat-val", style: { fontSize: 18 } }, formatSize(storageStats.art_cache?.bytes)), h("div", { className: "lv-stat-label" }, `Art Cache (${storageStats.art_cache?.files || 0})`)),
+                      h("div", { className: "lv-stat-card" }, h("div", { className: "lv-stat-val", style: { fontSize: 18 } }, formatSize(storageStats.metadata_cache?.bytes)), h("div", { className: "lv-stat-label" }, "AI Cache"))
+                    ),
+                    h(
+                      "div",
+                      { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "12px 14px", borderRadius: 12, background: "var(--lv-surface)" } },
+                      h(
+                        "div",
+                        null,
+                        h("div", { style: { fontSize: 13, fontWeight: 600 } }, "Database & Cache Maintenance"),
+                        h("div", { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 2 } }, `Logs: ${formatSize(storageStats.logs?.bytes)} · Compacts SQLite & prunes stale thumbnails`)
+                      ),
+                      h(
+                        "button",
+                        { type: "button", className: "lv-btn lv-btn-sm", disabled: cleaningStorage, onClick: handleCleanupStorage },
+                        cleaningStorage ? "Optimizing…" : "Optimize & Clean"
+                      )
+                    ),
+                    cleanMsg &&
+                      h("div", { style: { fontSize: 12, color: cleanMsg.startsWith("Error") ? "var(--lv-danger)" : "var(--lv-success)" } }, cleanMsg)
+                  )
+                : h("div", { style: { fontSize: 13, color: "var(--lv-subtext)" } }, "Loading storage statistics…"),
+              h(
+                "div",
+                { style: { marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--lv-hairline)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" } },
+                h(
+                  "div",
+                  null,
+                  h("div", { style: { fontSize: 13, fontWeight: 600 } }, "Organize Existing Library"),
+                  h("div", { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 2 } }, "Move indexed tracks into <Artist>/<Album>/<Track> folders under your download directory.")
+                ),
+                h("button", { type: "button", className: "lv-btn lv-btn-sm", disabled: busy, onClick: handleOrganizeAll }, "Organize Library…")
+              )
+            )
+        ),
+
+        // Sticky Save / Cancel Footer
         h(
           "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", paddingTop: 14, borderTop: "1px solid var(--lv-hairline)" } },
-          h("button", { className: "lv-btn lv-btn-sm lv-btn-ghost", disabled: busy, onClick: handleOrganizeAll }, "Organize Existing Library…"),
+          { className: "lv-settings-footer" },
+          h("button", { type: "button", className: "lv-btn lv-btn-sm lv-btn-ghost", disabled: busy, onClick: handleOrganizeAll }, "Organize Library…"),
           h(
             "div",
             { style: { display: "flex", gap: 8 } },
-            h("button", { className: "lv-btn lv-btn-ghost", onClick: onClose }, "Cancel"),
-            h("button", { className: "lv-btn lv-btn-primary", disabled: busy, onClick: handleSave }, busy ? "Saving…" : "Save")
+            h("button", { type: "button", className: "lv-btn lv-btn-ghost", onClick: onClose }, "Cancel"),
+            h("button", { type: "button", className: "lv-btn lv-btn-primary", disabled: busy, onClick: handleSave }, busy ? "Saving…" : "Save")
           )
         )
       )

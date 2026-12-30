@@ -27,9 +27,9 @@ Active backlog and handoff for standalone **SpotiVault**.
 - [x] **Custom Liquid Glass Local Preview mini-player:** Replace the raw Chromium `<audio controls>` widget with a custom floating mini-player (Play/Pause, Prev/Next across the preview queue, hover-swelling scrubber, volume control, mutual auto-pause with Spotify's main player, active equalizer highlight on the previewing track row, and 1-click Convert to M4A when previewing FLACs).
 
 #### Bundle 3 — Visual & Layout Polish
-- [ ] **Tabbed Settings modal with sticky footer:** Fixed header + sticky Save/Cancel footer with segmented tabs (**Folders**, **Downloads & Cookies**, **AI & Tagging**, **Storage**) and auto-hidden scrollbars.
-- [ ] **Album & Artist page polish:** Hide the redundant Album column inside album detail views; add Shuffle, quick Edit/Playlist actions, and subtle cover-tinted hero gradients; show track count and format hint on album cards; optional folding of 1-track self-titled files into Singles; spring reveal animations on modals and context menus.
-- [ ] **Actionable empty states:** Distinguish an empty library (onboarding actions for Add Music and Watch Folder) from no filter/search matches (1-click Clear Filters).
+- [x] **Tabbed Settings modal with sticky footer:** Fixed header + sticky Save/Cancel footer with segmented tabs (**Folders**, **Downloads & Cookies**, **AI & Tagging**, **Storage**) and auto-hidden scrollbars.
+- [x] **Album & Artist page polish:** Hide the redundant Album column inside album detail views; add Shuffle, quick Edit/Playlist actions, and subtle cover-tinted hero gradients; show track count and format hint on album cards; optional folding of 1-track self-titled files into Singles; spring reveal animations on modals and context menus.
+- [x] **Actionable empty states:** Distinguish an empty library (onboarding actions for Add Music and Watch Folder) from no filter/search matches (1-click Clear Filters).
 
 #### Bundle 4 — Power QoL
 - [ ] **Wi-Fi Send to Phone (QR transfer):** Opt-in temporary LAN download link + QR code on any track or album (single file or album ZIP, ephemeral token expiring after transfer/timeout).

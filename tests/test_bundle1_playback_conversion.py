@@ -224,6 +224,86 @@ class SmartFlacM4aPairTests(unittest.TestCase):
             self.assertEqual(index.get_track(flac_id)["genre"], "Alternative R&B")
             self.assertEqual(index.get_track(m4a_id)["genre"], "Alternative R&B")
 
+    def test_fold_single_track_self_titled_album_into_singles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "library.db"
+            music_dir = root / "Music"
+            music_dir.mkdir()
+            f1 = music_dir / "Chanel.m4a"
+            f2 = music_dir / "Nights.m4a"
+            f1.write_bytes(b"m4a-1")
+            f2.write_bytes(b"m4a-2")
+
+            index = idx_mod.LibraryIndex(db_path=db_path)
+            now = int(time.time())
+            t1 = self._insert_track(
+                index,
+                {
+                    "path": str(f1),
+                    "filename": f1.name,
+                    "folder": str(music_dir),
+                    "ext": "m4a",
+                    "size": 5000,
+                    "mtime_ns": f1.stat().st_mtime_ns,
+                    "duration": 210.0,
+                    "bitrate": 256,
+                    "sample_rate": 44100,
+                    "channels": 2,
+                    "codec": "aac",
+                    "title": "Chanel",
+                    "artist": "Frank Ocean",
+                    "album": "Chanel",
+                    "album_artist": "Frank Ocean",
+                    "year": "2017",
+                    "genre": "R&B",
+                    "track_number": 1,
+                    "disc_number": 1,
+                    "comment": "",
+                    "has_artwork": False,
+                    "spotify_compatible": True,
+                    "added_at": now,
+                },
+            )
+            t2 = self._insert_track(
+                index,
+                {
+                    "path": str(f2),
+                    "filename": f2.name,
+                    "folder": str(music_dir),
+                    "ext": "m4a",
+                    "size": 5000,
+                    "mtime_ns": f2.stat().st_mtime_ns,
+                    "duration": 307.0,
+                    "bitrate": 256,
+                    "sample_rate": 44100,
+                    "channels": 2,
+                    "codec": "aac",
+                    "title": "Nights",
+                    "artist": "Frank Ocean",
+                    "album": "Blonde",
+                    "album_artist": "Frank Ocean",
+                    "year": "2016",
+                    "genre": "R&B",
+                    "track_number": 9,
+                    "disc_number": 1,
+                    "comment": "",
+                    "has_artwork": False,
+                    "spotify_compatible": True,
+                    "added_at": now + 1,
+                },
+            )
+
+            snap_off = index.get_library_snapshot([str(music_dir)], aliases={}, fold_single_track_albums=False)
+            self.assertEqual(len(snap_off["albums"]), 2)
+            self.assertEqual(snap_off["single_track_ids"], [])
+
+            snap_on = index.get_library_snapshot([str(music_dir)], aliases={}, fold_single_track_albums=True)
+            self.assertEqual(len(snap_on["albums"]), 1)
+            self.assertEqual(snap_on["albums"][0]["name"], "Blonde")
+            self.assertEqual(snap_on["single_track_ids"], [t1])
+            self.assertNotIn(t2, snap_on["single_track_ids"])
+
 
 class ConversionManagerAndOutputDirTests(unittest.TestCase):
     def test_convert_track_uses_spotify_ready_folder(self) -> None:
