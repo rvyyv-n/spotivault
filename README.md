@@ -4,9 +4,9 @@
 
 # SpotiVault
 
-**Your local music library, first-class inside Spotify.**
+**Make Spotify's Local Files actually good.**
 
-Paste any streaming link or drop local files for tagged, cover-art-complete tracks with live synced lyrics.
+Import folders or paste streaming links for clean tags, cover art, album pages, and live lyrics.
 
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-181B18?style=flat-square" alt="Platform: Windows, macOS, Linux">
