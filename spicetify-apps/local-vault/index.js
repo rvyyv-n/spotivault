@@ -10,10 +10,10 @@ function LocalVaultApp() {
   const React = getReact();
   const h = React.createElement;
 
-  const [online, setOnline] = React.useState(() => readCachedLibrary().tracks.length > 0);
-  const [config, setConfig] = React.useState(null);
-  const [library, setLibrary] = React.useState(() => readCachedLibrary());
-  const [spotifyItems, setSpotifyItems] = React.useState([]);
+  const [library, setLibrary] = React.useState(readCachedLibrary);
+  const [online, setOnline] = React.useState(() => library.tracks.length > 0);
+  const [config, setConfig] = React.useState(readCachedConfig);
+  const [spotifyItems, setSpotifyItems] = React.useState(readCachedSpotifyItems);
   const [lucJobs, setLucJobs] = React.useState([]);
   const lucRefreshTimerRef = React.useRef(null);
   const [nowPlaying, setNowPlaying] = React.useState(() => ({
@@ -22,6 +22,8 @@ function LocalVaultApp() {
   }));
   const [jobs, setJobs] = React.useState([]);
   const [convertJobs, setConvertJobs] = React.useState([]);
+  const [lyricsJobs, setLyricsJobs] = React.useState([]);
+  const seenLyricsFoundRef = React.useRef(new Map()); // jobId -> foundCount
   const [spotifySync, setSpotifySync] = React.useState(null);
   const [dismissedSyncKey, setDismissedSyncKey] = React.useState(() => {
     try {
@@ -131,6 +133,8 @@ function LocalVaultApp() {
   const [showSettings, setShowSettings] = React.useState(false);
   const [hostOs, setHostOs] = React.useState(() => detectClientOs());
   const osLabels = React.useMemo(() => getOsLabels(hostOs), [hostOs]);
+  const [updateInfo, setUpdateInfo] = React.useState(null);
+  const lastUpdateCheckRef = React.useRef(0);
   const [previewTrack, setPreviewTrack] = React.useState(null);
   const [previewPlaying, setPreviewPlaying] = React.useState(false);
   const previewAudioRef = React.useRef(null);
@@ -286,59 +290,96 @@ function LocalVaultApp() {
     };
   }, []);
 
-  const lastLibVerRef = React.useRef(null);
+  const lastLibVerRef = React.useRef(getCachedLibraryVersion());
   const lastFocusCheckRef = React.useRef(0);
+
+  const applySpotifyItems = React.useCallback((items) => {
+    const res = writeCachedSpotifyItems(items);
+    if (res.changed) setSpotifyItems(res.items);
+  }, []);
 
   const refreshLibrary = React.useCallback(async (forceScan = false) => {
     try {
-      const [libRes, spItems] = await Promise.all([
-        forceScan
-          ? api("/api/library/scan", { method: "POST", body: JSON.stringify({ force: false }) })
-          : api("/api/library"),
-        loadSpotifyLocalIndex(),
-      ]);
-      if (typeof libRes.library_version === "number") lastLibVerRef.current = libRes.library_version;
-      setLibrary(libRes);
-      writeCachedLibrary(libRes);
-      setSpotifyItems(spItems);
+      const libPromise = forceScan
+        ? api("/api/library/scan", { method: "POST", body: JSON.stringify({ force: false }) }).then((data) => {
+            writeCachedLibrary(data);
+            return { notModified: false, library: data };
+          })
+        : fetchLibrarySnapshot({ scan: false });
+      const spPromise = loadSpotifyLocalIndex().catch(() => null);
+      const libResult = await libPromise;
+      if (libResult && !libResult.notModified && libResult.library) {
+        if (typeof libResult.library.library_version === "number") {
+          lastLibVerRef.current = libResult.library.library_version;
+        }
+        setLibrary(libResult.library);
+      } else if (libResult?.library && typeof libResult.library.library_version === "number") {
+        lastLibVerRef.current = libResult.library.library_version;
+      }
+      const spItems = await spPromise;
+      if (Array.isArray(spItems)) applySpotifyItems(spItems);
     } catch (err) {
       console.warn("[LocalVault] Library load error:", err);
     }
-  }, []);
+  }, [applySpotifyItems]);
 
-  // Parallel initial boot: config + downloads + library + Spotify index + optional health OS all fetched together
+  // Decoupled parallel boot: core companion endpoints render immediately without waiting on Spotify LocalFilesAPI pagination
   const checkConnection = React.useCallback(async () => {
+    const spPromise = loadSpotifyLocalIndex().catch(() => null);
+    const healthPromise = api("/api/health").catch(() => null);
+    const syncPromise = api("/api/spotify-sync").catch(() => null);
+    const convPromise = api("/api/convert/jobs").catch(() => ({ jobs: [] }));
+    const lyricsJobsPromise = api("/api/lyrics/jobs").catch(() => ({ jobs: [] }));
+
     try {
-      const [cRes, dRes, libRes, spItems, hRes, syncRes, convRes] = await Promise.all([
+      const [cRes, dRes, libResult] = await Promise.all([
         api("/api/config"),
         api("/api/downloads"),
-        api("/api/library"),
-        loadSpotifyLocalIndex(),
-        api("/api/health").catch(() => null),
-        api("/api/spotify-sync").catch(() => null),
-        api("/api/convert/jobs").catch(() => ({ jobs: [] })),
+        fetchLibrarySnapshot({ scan: false }),
       ]);
       const nextJobs = dRes.jobs || [];
-      const nextConvJobs = convRes?.jobs || [];
       prevDoneRef.current = nextJobs.filter((j) => j.status === "completed").length;
-      const seenMap = new Map();
-      for (const cj of nextConvJobs) seenMap.set(cj.id, Number(cj.completed || 0));
-      seenConvertStateRef.current = seenMap;
       setCloudImportAvailable(getSpotifyCloudImportFlagState() !== false);
-      if (typeof libRes.library_version === "number") lastLibVerRef.current = libRes.library_version;
-      if (hRes?.platform) setHostOs(detectClientOs(hRes.platform));
+      if (libResult?.library && typeof libResult.library.library_version === "number") {
+        lastLibVerRef.current = libResult.library.library_version;
+      }
+      writeCachedConfig(cRes.config);
       setOnline(true);
       setConfig(cRes.config);
       setJobs(nextJobs);
-      setConvertJobs(nextConvJobs);
-      if (syncRes) setSpotifySync(syncRes);
-      setLibrary(libRes);
-      writeCachedLibrary(libRes);
-      setSpotifyItems(spItems);
+      if (!libResult.notModified && libResult.library) {
+        setLibrary(libResult.library);
+      }
     } catch {
       setOnline(false);
+      return;
     }
-  }, []);
+
+    // Apply secondary data as each settles (never blocks library display or falsely marks companion offline)
+    healthPromise.then((hRes) => {
+      if (hRes?.platform) setHostOs(detectClientOs(hRes.platform));
+    });
+    syncPromise.then((syncRes) => {
+      if (syncRes) setSpotifySync(syncRes);
+    });
+    convPromise.then((convRes) => {
+      const nextConvJobs = convRes?.jobs || [];
+      const seenMap = new Map();
+      for (const cj of nextConvJobs) seenMap.set(cj.id, Number(cj.completed || 0));
+      seenConvertStateRef.current = seenMap;
+      setConvertJobs(nextConvJobs);
+    });
+    lyricsJobsPromise.then((ljRes) => {
+      const nextLJobs = ljRes?.jobs || [];
+      const seenL = new Map();
+      for (const lj of nextLJobs) seenL.set(lj.id, Number(lj.found || 0));
+      seenLyricsFoundRef.current = seenL;
+      setLyricsJobs(nextLJobs);
+    });
+    spPromise.then((spItems) => {
+      if (Array.isArray(spItems)) applySpotifyItems(spItems);
+    });
+  }, [applySpotifyItems]);
 
   React.useEffect(() => {
     checkConnection();
@@ -358,6 +399,13 @@ function LocalVaultApp() {
           refreshLibrary(false);
         }
       } catch {}
+      // Passive GitHub Releases update check on focus (backed by 24h companion cache; zero idle polling)
+      if (now - lastUpdateCheckRef.current >= 6 * 60 * 60 * 1000) {
+        lastUpdateCheckRef.current = now;
+        api("/api/update-check")
+          .then((uRes) => setUpdateInfo(uRes))
+          .catch(() => {});
+      }
     };
     const onVis = () => {
       if (document.visibilityState === "visible") checkForWatcherUpdates();
@@ -446,6 +494,37 @@ function LocalVaultApp() {
     };
   }, [online, hasActiveConversions, refreshLibrary]);
 
+  // Zero idle polling: ONLY poll /api/lyrics/jobs while a bulk lyrics pre-fetch job is actively running
+  const hasActiveLyricsJobs = lyricsJobs.some((j) => j.status === "queued" || j.status === "running");
+  React.useEffect(() => {
+    if (!online || !hasActiveLyricsJobs) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const lRes = await api("/api/lyrics/jobs");
+        if (cancelled) return;
+        const nextJobs = lRes.jobs || [];
+        let foundDelta = false;
+        const prevMap = seenLyricsFoundRef.current;
+        for (const lj of nextJobs) {
+          const prevFound = prevMap.get(lj.id) || 0;
+          const curFound = Number(lj.found || 0);
+          if (curFound > prevFound) foundDelta = true;
+          prevMap.set(lj.id, curFound);
+        }
+        setLyricsJobs(nextJobs);
+        if (foundDelta) {
+          setLyricsRevision((r) => r + 1);
+        }
+      } catch {}
+    }, 850);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [online, hasActiveLyricsJobs]);
+
   async function handlePlayTrack(track, contextTracks = [], opts = {}) {
     // Toggle Play/Pause immediately if this exact track is already open in the Local Preview player
     if (!opts.forceStart && previewTrack && previewTrack.id === track.id && previewAudioRef.current) {
@@ -486,7 +565,8 @@ function LocalVaultApp() {
         } catch {}
       }
       try {
-        await playInSpotifyContext(spItem, activeIndex, contextTracks, opts);
+        const playOpts = activeIndex === spotifyIndex ? { ...opts, resolvedMap: resolvedByTrackId } : opts;
+        await playInSpotifyContext(spItem, activeIndex, contextTracks, playOpts);
         setPreviewTrack(null);
         return;
       } catch (err) {
@@ -514,6 +594,13 @@ function LocalVaultApp() {
   function isCollectionPlaying(tracksList, collectionKey = null) {
     if (!nowPlaying.uri || !tracksList?.length) return false;
     if (collectionKey && window.__LV_ACTIVE_QUEUE__?.key !== collectionKey) return false;
+    const playingTrack = trackBySpotifyUri.get(nowPlaying.uri);
+    if (playingTrack) {
+      for (let i = 0; i < tracksList.length; i++) {
+        if (tracksList[i].id === playingTrack.id) return true;
+      }
+      return false;
+    }
     return tracksList.some((t) => {
       const sp = resolvedByTrackId.get(t.id);
       return (
@@ -606,6 +693,30 @@ function LocalVaultApp() {
         setConvertJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
       }
       notify(`Started converting ${plural(toConvert.length, "track")} to ${fmt.toUpperCase()}`);
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
+  async function handlePrefetchLyrics(tracksList, label = "") {
+    const list = (Array.isArray(tracksList) ? tracksList : []).filter(Boolean);
+    const ids = list.map((t) => t.id).filter(Boolean);
+    if (!ids.length) {
+      notify("No tracks available to fetch lyrics for");
+      return;
+    }
+    try {
+      const res = await api("/api/lyrics/prefetch", {
+        method: "POST",
+        body: JSON.stringify({
+          track_ids: ids,
+          label: label || `Pre-fetch Missing Lyrics (${plural(ids.length, "track")})`,
+        }),
+      });
+      if (res.job) {
+        setLyricsJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      }
+      notify(`Started pre-fetching missing lyrics for ${plural(ids.length, "track")}`);
     } catch (err) {
       notify(err.message, true);
     }
@@ -1005,14 +1116,20 @@ function LocalVaultApp() {
   const queryLower = deferredSearch.trim().toLowerCase();
 
   const spotifyIndex = React.useMemo(() => buildSpotifyIndex(spotifyItems), [spotifyItems]);
-  const resolvedByTrackId = React.useMemo(() => {
-    const m = new Map();
-    if (!spotifyIndex.items.length) return m;
+  const { resolvedByTrackId, trackBySpotifyUri } = React.useMemo(() => {
+    const byTrackId = new Map();
+    const byUri = new Map();
+    if (!spotifyIndex.items.length) return { resolvedByTrackId: byTrackId, trackBySpotifyUri: byUri };
     for (const t of library.tracks || []) {
       const sp = resolveSpotifyItem(t, spotifyIndex);
-      if (sp) m.set(t.id, sp);
+      if (!sp) continue;
+      byTrackId.set(t.id, sp);
+      if (sp.uri && !byUri.has(sp.uri)) byUri.set(sp.uri, t);
+      if (sp.altSynced?.uri && !byUri.has(sp.altSynced.uri)) byUri.set(sp.altSynced.uri, t);
+      if (sp.importedItem?.uri && !byUri.has(sp.importedItem.uri)) byUri.set(sp.importedItem.uri, t);
+      if (sp.importedItem?.episodeUri && !byUri.has(sp.importedItem.episodeUri)) byUri.set(sp.importedItem.episodeUri, t);
     }
-    return m;
+    return { resolvedByTrackId: byTrackId, trackBySpotifyUri: byUri };
   }, [library.tracks, spotifyIndex]);
 
   const importedCounts = React.useMemo(() => {
@@ -1039,7 +1156,7 @@ function LocalVaultApp() {
       const hit =
         (sp?.uri && byUri.get(sp.uri)) ||
         (sp?.localFileUri && byUri.get(sp.localFileUri)) ||
-        byTitle.get(normKey(t.title)) ||
+        byTitle.get(getTrackSearchMeta(t).normTitle) ||
         null;
       if (hit) m.set(t.id, hit);
     }
@@ -1067,15 +1184,53 @@ function LocalVaultApp() {
     return s;
   }, [spotifySync]);
 
+  const missingFolderCache = React.useMemo(() => {
+    const m = new Map();
+    if (!spotifySync?.prefs_found || missingSpotifyDirKeys.size === 0) return m;
+    for (const f of library.folders || []) {
+      const fk = normalizePathKey(f.path);
+      if (!fk) continue;
+      let missing = false;
+      for (const mk of missingSpotifyDirKeys) {
+        if (fk === mk || fk.startsWith(`${mk}/`)) {
+          missing = true;
+          break;
+        }
+      }
+      m.set(f.path, missing);
+    }
+    return m;
+  }, [library.folders, spotifySync, missingSpotifyDirKeys]);
+
   function isFolderMissingInSpotify(folderPath) {
     if (!spotifySync?.prefs_found || missingSpotifyDirKeys.size === 0) return false;
+    if (missingFolderCache.has(folderPath)) return missingFolderCache.get(folderPath);
     const fk = normalizePathKey(folderPath);
     if (!fk) return false;
+    let missing = false;
     for (const mk of missingSpotifyDirKeys) {
-      if (fk === mk || fk.startsWith(`${mk}/`)) return true;
+      if (fk === mk || fk.startsWith(`${mk}/`)) {
+        missing = true;
+        break;
+      }
     }
-    return false;
+    missingFolderCache.set(folderPath, missing);
+    return missing;
   }
+
+  const cardActionsRef = React.useRef(null);
+  cardActionsRef.current = {
+    openAlbum: (albId) => navigateVault({ tab: "albums", selectedAlbumId: albId }),
+    playAlbum: (alb) => {
+      const albTracks = (alb.track_ids || []).map((id) => tracksById.get(id)).filter(Boolean);
+      handlePlayCollection(albTracks, { disableShuffle: true, collectionKey: `album:${alb.id}` });
+    },
+    openArtist: (artId) => navigateVault({ tab: "artists", selectedArtistId: artId }),
+    playArtist: (art) => {
+      const artTracks = (art.track_ids || []).map((id) => tracksById.get(id)).filter(Boolean);
+      handlePlayCollection(artTracks, { collectionKey: `artist:${art.id}` });
+    },
+  };
 
   const rowActionsRef = React.useRef(null);
   rowActionsRef.current = {
@@ -1095,14 +1250,19 @@ function LocalVaultApp() {
     },
   };
 
-
+  const needsSpotifyForTracks = trackFilter === "imported" || trackFilter === "not_imported" || sortBy === "spotify";
+  const resolvedDepForTracks = needsSpotifyForTracks ? resolvedByTrackId : null;
+  const tracksTabActive = tab === "tracks";
+  const albumsTabActive = tab === "albums" && !selectedAlbumId;
+  const artistsTabActive = tab === "artists" && !selectedArtistId;
 
   const filteredTracks = React.useMemo(() => {
+    if (!tracksTabActive) return [];
     let list = [...(library.tracks || [])];
     if (trackFilter === "imported") {
-      list = list.filter((t) => Boolean(resolvedByTrackId.get(t.id)?.isImported));
+      list = list.filter((t) => Boolean(resolvedDepForTracks?.get(t.id)?.isImported));
     } else if (trackFilter === "not_imported") {
-      list = list.filter((t) => !resolvedByTrackId.get(t.id)?.isImported);
+      list = list.filter((t) => !resolvedDepForTracks?.get(t.id)?.isImported);
     } else if (trackFilter === "needs_meta") {
       list = list.filter((t) => !t.has_artwork || t.artist === "Unknown Artist" || t.album === "Unknown Album");
     } else if (trackFilter === "duplicates") {
@@ -1110,49 +1270,43 @@ function LocalVaultApp() {
     } else if (trackFilter === "incompatible") {
       list = list.filter((t) => !t.spotify_compatible);
     } else if (trackFilter === "lossless") {
-      list = list.filter((t) => ["flac", "wav", "aiff", "aif"].includes(t.ext));
+      list = list.filter((t) => t.ext === "flac" || t.ext === "wav" || t.ext === "aiff" || t.ext === "aif");
     } else if (trackFilter.startsWith("folder:")) {
-      const f = trackFilter.slice(7);
-      list = list.filter((t) => pathsEqual(t.folder, f));
+      const targetKey = normalizePathKey(trackFilter.slice(7));
+      list = list.filter((t) => getTrackSearchMeta(t).folderKey === targetKey);
     }
 
     if (queryLower) {
-      list = list.filter(
-        (t) =>
-          (t.title || "").toLowerCase().includes(queryLower) ||
-          (t.artist || "").toLowerCase().includes(queryLower) ||
-          (t.primary_artist || "").toLowerCase().includes(queryLower) ||
-          (t.album || "").toLowerCase().includes(queryLower) ||
-          (t.ext || "").toLowerCase().includes(queryLower)
-      );
+      list = list.filter((t) => getTrackSearchMeta(t).haystack.includes(queryLower));
     }
 
     const dir = sortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
       if (trackFilter === "duplicates" && sortBy === "recent") {
         // Group duplicate pairs together cleanly
-        const cmp = (a.title || "").localeCompare(b.title || "");
+        const cmp = compareLocaleText(a.title, b.title);
         if (cmp !== 0) return cmp;
         return (b.is_recommended_keep ? 1 : 0) - (a.is_recommended_keep ? 1 : 0);
       }
       if (sortBy === "spotify") {
-        const ai = resolvedByTrackId.get(a.id)?.isImported ? 1 : 0;
-        const bi = resolvedByTrackId.get(b.id)?.isImported ? 1 : 0;
+        const ai = resolvedDepForTracks?.get(a.id)?.isImported ? 1 : 0;
+        const bi = resolvedDepForTracks?.get(b.id)?.isImported ? 1 : 0;
         if (ai !== bi) return dir * (ai - bi);
         return (b.added_at || 0) - (a.added_at || 0);
       }
-      if (sortBy === "title") return dir * (a.title || "").localeCompare(b.title || "");
-      if (sortBy === "artist") return dir * (a.primary_artist || a.artist || "").localeCompare(b.primary_artist || b.artist || "");
-      if (sortBy === "album") return dir * (a.album || "").localeCompare(b.album || "");
+      if (sortBy === "title") return dir * compareLocaleText(a.title, b.title);
+      if (sortBy === "artist") return dir * compareLocaleText(a.primary_artist || a.artist, b.primary_artist || b.artist);
+      if (sortBy === "album") return dir * compareLocaleText(a.album, b.album);
       if (sortBy === "bitrate") return dir * ((a.bitrate || 0) - (b.bitrate || 0));
       if (sortBy === "duration") return dir * ((a.duration || 0) - (b.duration || 0));
       return dir * ((a.added_at || 0) - (b.added_at || 0));
     });
     return list;
-  }, [library.tracks, trackFilter, queryLower, sortBy, sortDir, resolvedByTrackId]);
+  }, [tracksTabActive, library.tracks, trackFilter, queryLower, sortBy, sortDir, resolvedDepForTracks]);
 
   const filteredAlbums = React.useMemo(() => {
-    let list = [...(library.albums || [])].filter(
+    if (!albumsTabActive) return [];
+    let list = (library.albums || []).filter(
       (a) => a.name && !["unknown album", "singles", "single"].includes(a.name.trim().toLowerCase())
     );
     if (queryLower) {
@@ -1162,16 +1316,17 @@ function LocalVaultApp() {
     }
     const dir = albumSortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
-      if (albumSort === "artist") return dir * (a.artist || "").localeCompare(b.artist || "");
-      if (albumSort === "year") return dir * (a.year || "").localeCompare(b.year || "");
+      if (albumSort === "artist") return dir * compareLocaleText(a.artist, b.artist);
+      if (albumSort === "year") return dir * compareLocaleText(a.year, b.year);
       if (albumSort === "recent") return dir * ((a.added_at || 0) - (b.added_at || 0));
       if (albumSort === "tracks") return dir * ((a.track_count || 0) - (b.track_count || 0));
-      return dir * (a.name || "").localeCompare(b.name || "");
+      return dir * compareLocaleText(a.name, b.name);
     });
     return list;
-  }, [library.albums, queryLower, albumSort, albumSortDir]);
+  }, [albumsTabActive, library.albums, queryLower, albumSort, albumSortDir]);
 
   const filteredSingles = React.useMemo(() => {
+    if (!albumsTabActive) return [];
     const idSet = Array.isArray(library.single_track_ids) ? new Set(library.single_track_ids) : null;
     let list = (library.tracks || []).filter((t) =>
       idSet
@@ -1179,15 +1334,10 @@ function LocalVaultApp() {
         : ["", "unknown album", "singles", "single"].includes((t.album || "").trim().toLowerCase())
     );
     if (queryLower) {
-      list = list.filter(
-        (t) =>
-          (t.title || "").toLowerCase().includes(queryLower) ||
-          (t.artist || "").toLowerCase().includes(queryLower) ||
-          (t.primary_artist || "").toLowerCase().includes(queryLower)
-      );
+      list = list.filter((t) => getTrackSearchMeta(t).haystack.includes(queryLower));
     }
     return list;
-  }, [library.tracks, library.single_track_ids, queryLower]);
+  }, [albumsTabActive, library.tracks, library.single_track_ids, queryLower]);
 
   const featuredArtistCount = React.useMemo(
     () => (library.artists || []).filter((a) => a.is_main_artist === false).length,
@@ -1195,6 +1345,7 @@ function LocalVaultApp() {
   );
 
   const filteredArtists = React.useMemo(() => {
+    if (!artistsTabActive) return [];
     let list = [...(library.artists || [])];
     if (!showFeaturedArtists) {
       list = list.filter((a) => a.is_main_artist !== false);
@@ -1204,13 +1355,13 @@ function LocalVaultApp() {
     }
     const dir = artistSortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
-      if (artistSort === "name") return dir * (a.name || "").localeCompare(b.name || "");
+      if (artistSort === "name") return dir * compareLocaleText(a.name, b.name);
       if (artistSort === "albums") return dir * ((a.album_count || 0) - (b.album_count || 0));
       if (artistSort === "recent") return dir * ((a.added_at || 0) - (b.added_at || 0));
       return dir * ((a.track_count || 0) - (b.track_count || 0));
     });
     return list;
-  }, [library.artists, showFeaturedArtists, queryLower, artistSort, artistSortDir]);
+  }, [artistsTabActive, library.artists, showFeaturedArtists, queryLower, artistSort, artistSortDir]);
 
   function handleShufflePlayCollection(tracksList, collectionKey = null) {
     if (!tracksList?.length) return;
@@ -1596,13 +1747,58 @@ function LocalVaultApp() {
           ? Array.from(new Set(tracksList.map((tr) => Number(tr.disc_number) || 1)))
           : [];
         const useDiscHeaders = distinctDiscs.length > 1;
+        const renderOneTrackRow = (t, index, displayIdxOverride = null) => {
+          const spItem = resolvedByTrackId.get(t.id) || null;
+          const isPreviewCurrent = Boolean(previewTrack && previewTrack.id === t.id);
+          const isSpotifyCurrent = Boolean(
+            spItem &&
+              (nowPlaying.uri === spItem.uri ||
+                (spItem.altSynced && nowPlaying.uri === spItem.altSynced.uri) ||
+                (spItem.importedItem &&
+                  (nowPlaying.uri === spItem.importedItem.uri || nowPlaying.uri === spItem.importedItem.episodeUri)))
+          );
+          const isCurrent = isSpotifyCurrent || isPreviewCurrent;
+          const isPlayingThis = Boolean((isSpotifyCurrent && nowPlaying.isPlaying) || (isPreviewCurrent && previewPlaying));
+          return h(TrackRow, {
+            key: t.id,
+            t,
+            index,
+            displayIndex: displayIdxOverride,
+            spReady: Boolean(spItem),
+            isImported: Boolean(spItem?.isImported),
+            cloudImportAvailable,
+            folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
+            hideAlbumColumn,
+            reorderable,
+            isDragTarget: reorderable && dragOverTrackId === t.id && dragTrackId !== t.id,
+            uploadJob: uploadJobByTrackId.get(t.id) || null,
+            isCurrent,
+            isPlayingThis,
+            isSelected: selectedIdSet.has(t.id),
+            menuOpen: contextMenuTrackIdSet.has(t.id),
+            showCheck,
+            showDupBadge,
+            selectMode,
+            actionsRef: rowActionsRef,
+            tracksListRef: activeTracksListRef,
+          });
+        };
+
+        if (!useDiscHeaders) {
+          const shouldVirtualize = !reorderable && tracksList.length > 100;
+          return h(VirtualizedTrackBody, {
+            tracksList,
+            enabled: shouldVirtualize,
+            renderRow: (t, index) => renderOneTrackRow(t, index, null),
+          });
+        }
+
         let lastDisc = null;
         let discRowIdx = 0;
         const nodes = [];
-
         tracksList.forEach((t, index) => {
           const curDisc = Number(t.disc_number) || 1;
-          if (useDiscHeaders && curDisc !== lastDisc) {
+          if (curDisc !== lastDisc) {
             lastDisc = curDisc;
             discRowIdx = 0;
             nodes.push(
@@ -1615,42 +1811,7 @@ function LocalVaultApp() {
             );
           }
           discRowIdx += 1;
-          const spItem = resolvedByTrackId.get(t.id) || null;
-          const isPreviewCurrent = Boolean(previewTrack && previewTrack.id === t.id);
-          const isSpotifyCurrent = Boolean(
-            spItem &&
-              (nowPlaying.uri === spItem.uri ||
-                (spItem.altSynced && nowPlaying.uri === spItem.altSynced.uri) ||
-                (spItem.importedItem &&
-                  (nowPlaying.uri === spItem.importedItem.uri || nowPlaying.uri === spItem.importedItem.episodeUri)))
-          );
-          const isCurrent = isSpotifyCurrent || isPreviewCurrent;
-          const isPlayingThis = Boolean((isSpotifyCurrent && nowPlaying.isPlaying) || (isPreviewCurrent && previewPlaying));
-          nodes.push(
-            h(TrackRow, {
-              key: t.id,
-              t,
-              index,
-              displayIndex: useDiscHeaders ? discRowIdx : null,
-              spReady: Boolean(spItem),
-              isImported: Boolean(spItem?.isImported),
-              cloudImportAvailable,
-              folderMissingInSpotify: isFolderMissingInSpotify(t.folder),
-              hideAlbumColumn,
-              reorderable,
-              isDragTarget: reorderable && dragOverTrackId === t.id && dragTrackId !== t.id,
-              uploadJob: uploadJobByTrackId.get(t.id) || null,
-              isCurrent,
-              isPlayingThis,
-              isSelected: selectedIdSet.has(t.id),
-              menuOpen: contextMenuTrackIdSet.has(t.id),
-              showCheck,
-              showDupBadge,
-              selectMode,
-              actionsRef: rowActionsRef,
-              tracksListRef: activeTracksListRef,
-            })
-          );
+          nodes.push(renderOneTrackRow(t, index, discRowIdx));
         });
         return nodes;
       })()
@@ -1786,6 +1947,12 @@ function LocalVaultApp() {
                     onClick: () => setQrTransferModal({ tracks: albumTracks, label: album.name }),
                   },
                   { key: "ai", label: "AI Clean Album", icon: "sparkles", onClick: () => setAiModalState({ tracks: albumTracks, mode: "selected" }) },
+                  {
+                    key: "prefetch-lyrics",
+                    label: "Pre-fetch Missing Lyrics",
+                    icon: "lyrics",
+                    onClick: () => handlePrefetchLyrics(albumTracks, `Pre-fetch Lyrics · ${album.name}`),
+                  },
                   { type: "sep" },
                   {
                     key: "convert-m4a",
@@ -1927,31 +2094,22 @@ function LocalVaultApp() {
         ? renderTrackTable(filteredSingles, { sortable: false })
         : !filteredAlbums.length
         ? h("div", { className: "lv-empty" }, "No full albums yet — switch to Singles to view standalone tracks.")
-        : h(
-            "div",
-            { className: "lv-card-grid" },
-            filteredAlbums.map((alb) =>
-              h(
-                "div",
-                { key: alb.id, className: "lv-media-card", onClick: () => navigateVault({ tab: "albums", selectedAlbumId: alb.id }) },
-                h(CoverArt, {
-                  artworkUrl: alb.artwork_url,
-                  onPlay: () => {
-                    const albTracks = alb.track_ids.map((id) => tracksById.get(id)).filter(Boolean);
-                    handlePlayCollection(albTracks, { disableShuffle: true, collectionKey: `album:${alb.id}` });
-                  },
+        : (() => {
+            const AlbumCard = getAlbumCardComponent();
+            return h(VirtualizedCardGrid, {
+              items: filteredAlbums,
+              enabled: filteredAlbums.length > 120,
+              renderCard: (alb) =>
+                h(AlbumCard, {
+                  key: alb.id,
+                  alb,
+                  subText: `${alb.artist}${alb.year ? ` · ${alb.year}` : ""}`,
+                  metaText: `${plural(alb.track_count, "track")}${alb.formats?.length ? ` · ${alb.formats.slice(0, 2).join("/")}` : ""}`,
+                  showLosslessDot: !alb.all_spotify_compatible,
+                  actionsRef: cardActionsRef,
                 }),
-                h("div", { className: "lv-card-title" }, alb.name),
-                h("div", { className: "lv-card-sub" }, `${alb.artist}${alb.year ? ` · ${alb.year}` : ""}`),
-                h(
-                  "div",
-                  { className: "lv-card-meta" },
-                  !alb.all_spotify_compatible && h("span", { className: "lv-fmt-dot lossless", title: "Contains non-Spotify tracks" }),
-                  `${plural(alb.track_count, "track")}${alb.formats?.length ? ` · ${alb.formats.slice(0, 2).join("/")}` : ""}`
-                )
-              )
-            )
-          )
+            });
+          })()
     );
   }
 
@@ -2054,6 +2212,12 @@ function LocalVaultApp() {
                   { key: "queue", label: "Add to Queue", icon: "queue", onClick: () => handleQueueTracks(artistTracks) },
                   { key: "edit", label: "Edit All Tracks", icon: "edit", onClick: () => setEditingTracks({ mode: "batch", tracks: artistTracks }) },
                   { key: "ai", label: "AI Clean Tracks", icon: "sparkles", onClick: () => setAiModalState({ tracks: artistTracks, mode: "selected" }) },
+                  {
+                    key: "prefetch-lyrics",
+                    label: "Pre-fetch Missing Lyrics",
+                    icon: "lyrics",
+                    onClick: () => handlePrefetchLyrics(artistTracks, `Pre-fetch Lyrics · ${artist.name}`),
+                  },
                   artist.name !== "Unknown Artist" && { key: "photo", label: "Change Artist Photo", icon: "image", onClick: () => setArtistPhotoModal(artist.name) },
                   { key: "merge", label: "Merge Into…", icon: "merge", onClick: () => setMergeModalState({ prefillSource: artist.name }) },
                   { type: "sep" },
@@ -2138,33 +2302,23 @@ function LocalVaultApp() {
           ),
           h("button", { className: "lv-btn lv-btn-primary lv-btn-sm", onClick: () => setMergeModalState({}) }, h(Icon, { name: "merge", size: 13 }), "Review & Merge")
         ),
-      h(
-        "div",
-        { className: "lv-card-grid" },
-        filteredArtists.map((art) =>
-          h(
-            "div",
-            { key: art.id, className: "lv-media-card", style: { textAlign: "center" }, onClick: () => navigateVault({ tab: "artists", selectedArtistId: art.id }) },
-            h(CoverArt, {
-              artworkUrl: art.portrait_url || art.artwork_url,
-              fallbackArtworkUrl: art.artwork_url,
-              round: true,
-              onPlay: () => {
-                const artTracks = art.track_ids.map((id) => tracksById.get(id)).filter(Boolean);
-                handlePlayCollection(artTracks, { collectionKey: `artist:${art.id}` });
-              },
+      (() => {
+        const ArtistCard = getArtistCardComponent();
+        return h(VirtualizedCardGrid, {
+          items: filteredArtists,
+          enabled: filteredArtists.length > 120,
+          renderCard: (art) =>
+            h(ArtistCard, {
+              key: art.id,
+              art,
+              subText:
+                art.album_count > 0
+                  ? `${plural(art.album_count, "album")} · ${plural(art.track_count, "track")}`
+                  : plural(art.track_count, "track"),
+              actionsRef: cardActionsRef,
             }),
-            h("div", { className: "lv-card-title" }, art.name),
-            h(
-              "div",
-              { className: "lv-card-sub" },
-              art.album_count > 0
-                ? `${plural(art.album_count, "album")} · ${plural(art.track_count, "track")}`
-                : plural(art.track_count, "track")
-            )
-          )
-        )
-      )
+        });
+      })()
     );
   }
 
@@ -2276,52 +2430,43 @@ function LocalVaultApp() {
     };
   }, [tab]);
 
-  // Resolve currently playing Spotify local track or preview track for LiveLyricsView
+  // Resolve currently playing Spotify local track or preview track for LiveLyricsView (O(1) via trackBySpotifyUri; skipped when tab !== "lyrics")
   const activeLyricsContext = React.useMemo(() => {
+    if (tab !== "lyrics") return { track: null, spItem: null };
     let spItemLive = null;
     try {
       spItemLive = Spicetify.Platform?.PlayerAPI?.getState?.()?.item || Spicetify.Player?.data?.item || null;
     } catch {}
     const liveUri = String(nowPlaying.uri || spItemLive?.uri || "");
+    const directTrack = liveUri ? trackBySpotifyUri.get(liveUri) || null : null;
     const isLiveLocal =
       Boolean(spItemLive?.isLocal) ||
       liveUri.startsWith("spotify:local:") ||
-      Boolean(liveUri && (library.tracks || []).some((t) => {
-        const sp = resolvedByTrackId.get(t.id);
-        return sp && (sp.uri === liveUri || sp.altSynced?.uri === liveUri || sp.importedItem?.uri === liveUri);
-      }));
+      Boolean(directTrack);
 
     if (previewTrack && (!isLiveLocal || previewPlaying)) {
       return { track: previewTrack, spItem: null };
     }
     if (liveUri) {
-      for (const t of library.tracks || []) {
-        const sp = resolvedByTrackId.get(t.id);
-        if (
-          sp &&
-          (sp.uri === liveUri ||
-            sp.altSynced?.uri === liveUri ||
-            sp.importedItem?.uri === liveUri ||
-            sp.importedItem?.episodeUri === liveUri)
-        ) {
-          return { track: t, spItem: spItemLive };
-        }
+      if (directTrack) {
+        return { track: directTrack, spItem: spItemLive };
       }
       // Fallback match by title + artist if LocalFilesAPI URI differed slightly
       if (isLiveLocal && spItemLive) {
         const parsed = parseLocalUriParts(liveUri);
         const liveTitle = normKey(spItemLive.name || parsed?.title || "");
         const liveArtist = normKey((spItemLive.artists || []).map((a) => a?.name).join(" ") || parsed?.artist || "");
-        const hit = (library.tracks || []).find(
-          (t) => normKey(t.title) === liveTitle && (!liveArtist || normKey(t.artist).includes(liveArtist) || liveArtist.includes(normKey(t.primary_artist)))
-        );
+        const hit = (library.tracks || []).find((t) => {
+          const tm = getTrackSearchMeta(t);
+          return tm.normTitle === liveTitle && (!liveArtist || tm.normArtist.includes(liveArtist) || liveArtist.includes(tm.normPrimary));
+        });
         if (hit) return { track: hit, spItem: spItemLive };
         return { track: null, spItem: spItemLive };
       }
     }
     if (previewTrack) return { track: previewTrack, spItem: null };
     return { track: null, spItem: null };
-  }, [nowPlaying.uri, library.tracks, resolvedByTrackId, previewTrack, previewPlaying]);
+  }, [tab, nowPlaying.uri, library.tracks, trackBySpotifyUri, previewTrack, previewPlaying]);
 
   const stats = library.stats || {};
   const activeDownloads = jobs.filter((j) => ["queued", "downloading", "processing", "tagging"].includes(j.status)).length;
@@ -2342,8 +2487,8 @@ function LocalVaultApp() {
     ? pathBasename(trackFilter.slice(7))
     : filterLabelMap[trackFilter] || "";
 
-  const tracksPlaying = isCollectionPlaying(filteredTracks, "tracks-view") && nowPlaying.isPlaying;
-  const effectiveAlbumView = albumView === "singles" || (!filteredAlbums.length && filteredSingles.length > 0) ? "singles" : "albums";
+  const tracksPlaying = tracksTabActive && isCollectionPlaying(filteredTracks, "tracks-view") && nowPlaying.isPlaying;
+  const effectiveAlbumView = albumView === "singles" || (albumsTabActive && !filteredAlbums.length && filteredSingles.length > 0) ? "singles" : "albums";
 
   return h(
     "div",
@@ -2394,6 +2539,12 @@ function LocalVaultApp() {
               onClick: () => setAiModalState({ mode: stats.needs_metadata > 0 ? "needs_meta" : "all" }),
             },
             {
+              key: "prefetch-lyrics",
+              label: "Pre-fetch Missing Lyrics",
+              icon: "lyrics",
+              onClick: () => handlePrefetchLyrics(library.tracks || [], "Pre-fetch Missing Lyrics (Library)"),
+            },
+            {
               key: "upload-spotify",
               label: "Upload to Spotify…",
               icon: "cloudUpload",
@@ -2439,7 +2590,7 @@ function LocalVaultApp() {
             { type: "sep" },
             {
               key: "settings",
-              label: "Settings",
+              label: updateInfo?.update_available ? `Settings · v${updateInfo.latest_version}` : "Settings",
               icon: "settings",
               onClick: () => setShowSettings(true),
             },
@@ -2522,8 +2673,8 @@ function LocalVaultApp() {
       );
     })(),
 
-    // Active / Recent Batch Conversion Progress Card
-    convertJobs.length > 0 &&
+    // Active / Recent Batch Conversion & Bulk Lyrics Pre-fetch Progress Stack
+    (convertJobs.length > 0 || lyricsJobs.length > 0) &&
       h(
         "div",
         { className: "lv-convert-jobs-stack" },
@@ -2531,7 +2682,7 @@ function LocalVaultApp() {
           const isRunning = cj.status === "queued" || cj.status === "converting";
           return h(
             "div",
-            { key: cj.id, className: "lv-convert-progress-card" },
+            { key: `conv-${cj.id}`, className: "lv-convert-progress-card" },
             h(
               "div",
               { style: { flex: 1, minWidth: 0 } },
@@ -2571,6 +2722,56 @@ function LocalVaultApp() {
                     onClick: async () => {
                       await api(`/api/convert/jobs/${encodeURIComponent(cj.id)}`, { method: "DELETE" }).catch(() => {});
                       setConvertJobs((prev) => prev.filter((x) => x.id !== cj.id));
+                    },
+                  },
+                  h(Icon, { name: "close", size: 13 })
+                )
+          );
+        }),
+        lyricsJobs.slice(0, 3).map((lj) => {
+          const isRunning = lj.status === "queued" || lj.status === "running";
+          return h(
+            "div",
+            { key: `lyr-${lj.id}`, className: "lv-convert-progress-card" },
+            h(
+              "div",
+              { style: { flex: 1, minWidth: 0 } },
+              h(
+                "div",
+                { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 } },
+                h("span", { className: "lv-truncate", style: { fontWeight: 600, fontSize: 13 } }, lj.label),
+                h("span", { style: { fontSize: 11.5, color: "var(--lv-subtext)", flexShrink: 0 } }, `${Math.round(lj.progress || 0)}%`)
+              ),
+              h("div", { className: "lv-truncate", style: { fontSize: 12, color: "var(--lv-subtext)", marginTop: 2 } }, lj.message),
+              h(
+                "div",
+                { className: "lv-progress-bar", style: { marginTop: 6 } },
+                h("div", { className: `lv-progress-fill ${lj.status === "completed" ? "done" : ""}`, style: { width: `${lj.progress || 0}%` } })
+              )
+            ),
+            isRunning
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-btn lv-btn-sm lv-btn-ghost lv-btn-danger",
+                    onClick: async () => {
+                      await api(`/api/lyrics/jobs/${encodeURIComponent(lj.id)}/cancel`, { method: "POST" }).catch(() => {});
+                      const lRes = await api("/api/lyrics/jobs").catch(() => ({ jobs: [] }));
+                      setLyricsJobs(lRes.jobs || []);
+                    },
+                  },
+                  "Cancel"
+                )
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lv-btn lv-btn-icon",
+                    title: "Dismiss",
+                    onClick: async () => {
+                      await api(`/api/lyrics/jobs/${encodeURIComponent(lj.id)}`, { method: "DELETE" }).catch(() => {});
+                      setLyricsJobs((prev) => prev.filter((x) => x.id !== lj.id));
                     },
                   },
                   h(Icon, { name: "close", size: 13 })
@@ -3090,7 +3291,13 @@ function LocalVaultApp() {
     showSettings &&
       h(SettingsModal, {
         config,
+        hostOs,
         osLabels,
+        updateInfo,
+        onUpdateInfo: (uRes) => {
+          lastUpdateCheckRef.current = Date.now();
+          setUpdateInfo(uRes);
+        },
         onClose: () => setShowSettings(false),
         onSaved: (nextCfg) => {
           setConfig(nextCfg);

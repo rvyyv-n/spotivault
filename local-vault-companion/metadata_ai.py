@@ -9,6 +9,7 @@ Zero third-party dependencies (Python stdlib only). Supports:
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import html as _html
 import json
@@ -78,13 +79,23 @@ class _LockedDict(dict):
         with _CACHE_LOCK:
             return super().__contains__(key)
 
+    def __init__(self, *args: Any, maxsize: int = 512, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._maxsize = max(0, int(maxsize))
+
     def __getitem__(self, key: Any) -> Any:
         with _CACHE_LOCK:
             return super().__getitem__(key)
 
     def __setitem__(self, key: Any, value: Any) -> None:
         with _CACHE_LOCK:
+            if key in self:
+                super().pop(key, None)
             super().__setitem__(key, value)
+            if self._maxsize > 0:
+                while len(self) > self._maxsize:
+                    oldest = next(iter(self))
+                    super().pop(oldest, None)
 
     def get(self, key: Any, default: Any = None) -> Any:
         with _CACHE_LOCK:
@@ -370,59 +381,85 @@ PROVIDER_DEFAULTS = {
 # Canonical Artist Normalization & Alias Helpers
 # ---------------------------------------------------------------------------
 
+_NORM_KEY_RE = re.compile(r"[^a-z0-9]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:,|;|/|(?:\b(?:feat\.?|ft\.?|featuring|with)\b))\s*",
+    re.IGNORECASE,
+)
+_COMMA_EXCEPTION_PATS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (f"__LVART{idx}__", re.compile(re.escape(exc), re.IGNORECASE))
+    for idx, exc in enumerate(COMMA_ARTIST_EXCEPTIONS)
+)
+
+
 def _norm_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower()).strip()
+    return _NORM_KEY_RE.sub("", (text or "").lower()).strip()
+
+
+@functools.lru_cache(maxsize=32)
+def _build_alias_norm_map(items: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    normed: dict[str, str] = {}
+    for ak, av in items:
+        nk = _norm_key(ak)
+        if nk and nk not in normed:
+            normed[nk] = str(av or "").strip()
+    return normed
 
 
 def apply_artist_alias(name: str, aliases: dict[str, str] | None = None) -> str:
-    cleaned = re.sub(r"\s+", " ", (name or "").strip())
+    cleaned = _WHITESPACE_RE.sub(" ", (name or "").strip())
     if not cleaned:
         return ""
     if aliases:
         hit = aliases.get(cleaned.lower())
         if hit:
             return hit.strip()
-        # Also match stripped punctuation/spaces (e.g. "A$AP Rocky" vs "ASAP Rocky")
+        # O(1) lookup for stripped punctuation/spaces (e.g. "A$AP Rocky" vs "ASAP Rocky")
         nk = _norm_key(cleaned)
-        for ak, av in aliases.items():
-            if _norm_key(ak) == nk:
-                return av.strip()
+        if nk:
+            norm_map = _build_alias_norm_map(tuple(aliases.items()))
+            nhit = norm_map.get(nk)
+            if nhit:
+                return nhit
     return cleaned
 
 
-def split_artist_parts(raw: str) -> list[str]:
-    """Split a combined artist string like 'Kanye West, 070 Shake' into ordered parts."""
-    text = re.sub(r"\s+", " ", (raw or "").strip())
+@functools.lru_cache(maxsize=4096)
+def _split_artist_parts_cached(text: str) -> tuple[str, ...]:
     if not text:
-        return []
+        return ()
     if text.lower() in COMMA_ARTIST_EXCEPTIONS:
-        return [text]
+        return (text,)
     # Preserve known comma-artists inside larger strings via sentinel
     sentinel_map: dict[str, str] = {}
     working = text
-    for idx, exc in enumerate(COMMA_ARTIST_EXCEPTIONS):
-        pat = re.compile(re.escape(exc), re.IGNORECASE)
-        if pat.search(working):
-            token = f"__LVART{idx}__"
+    if "," in working:
+        for token, pat in _COMMA_EXCEPTION_PATS:
             m = pat.search(working)
             if m:
                 sentinel_map[token] = m.group(0)
                 working = pat.sub(token, working)
 
-    # Split on feat/ft/featuring/comma/semicolon/slash/x
-    parts = re.split(
-        r"\s*(?:,|;|/|(?:\b(?:feat\.?|ft\.?|featuring|with)\b))\s*",
-        working,
-        flags=re.IGNORECASE,
-    )
+    # Split on feat/ft/featuring/comma/semicolon/slash/with
+    parts = _ARTIST_SPLIT_RE.split(working)
     out: list[str] = []
     for p in parts:
         p = p.strip(" ()[]-")
-        for token, orig in sentinel_map.items():
-            p = p.replace(token, orig)
+        if sentinel_map:
+            for token, orig in sentinel_map.items():
+                p = p.replace(token, orig)
         if p:
             out.append(p)
-    return out or [text]
+    return tuple(out) if out else (text,)
+
+
+def split_artist_parts(raw: str) -> list[str]:
+    """Split a combined artist string like 'Kanye West, 070 Shake' into ordered parts."""
+    text = _WHITESPACE_RE.sub(" ", (raw or "").strip())
+    if not text:
+        return []
+    return list(_split_artist_parts_cached(text))
 
 
 def extract_primary_artist(
@@ -431,17 +468,17 @@ def extract_primary_artist(
     aliases: dict[str, str] | None = None,
 ) -> str:
     """Resolve one canonical primary artist for consistent Artist tab grouping."""
-    aa = re.sub(r"\s+", " ", (album_artist or "").strip())
-    ar = re.sub(r"\s+", " ", (artist or "").strip())
+    aa = _WHITESPACE_RE.sub(" ", (album_artist or "").strip())
+    ar = _WHITESPACE_RE.sub(" ", (artist or "").strip())
 
     # Prefer album_artist when it is meaningful and not generic
     candidate = ""
     if aa and aa.lower() not in GENERIC_ARTISTS:
         # Even if album_artist has multiple artists, take the first unless it's an exception
-        parts = split_artist_parts(aa)
+        parts = _split_artist_parts_cached(aa)
         candidate = parts[0] if parts else aa
     elif ar and ar.lower() not in GENERIC_ARTISTS:
-        parts = split_artist_parts(ar)
+        parts = _split_artist_parts_cached(ar)
         candidate = parts[0] if parts else ar
     else:
         return "Unknown Artist"
@@ -455,12 +492,12 @@ def extract_track_artists(
     aliases: dict[str, str] | None = None,
 ) -> list[str]:
     """Return every individual canonical artist on a track in order (deduplicated)."""
-    ar = re.sub(r"\s+", " ", (artist or "").strip())
+    ar = _WHITESPACE_RE.sub(" ", (artist or "").strip())
     if not ar or ar.lower() in GENERIC_ARTISTS:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for part in split_artist_parts(ar):
+    for part in _split_artist_parts_cached(ar):
         cleaned = apply_artist_alias(part, aliases)
         if not cleaned or cleaned.lower() in GENERIC_ARTISTS:
             continue
@@ -545,6 +582,14 @@ def detect_duplicates(
     for tk, candidates in buckets.items():
         if len(candidates) < 2:
             continue
+        # Precompute normalized primary artists once per candidate (reuse snapshot value when available)
+        cand_arts = [
+            (
+                str(c.get("primary_artist") or "").strip()
+                or extract_primary_artist(c.get("artist", ""), c.get("album_artist", ""), aliases)
+            ).lower()
+            for c in candidates
+        ]
         # Cluster within this title bucket by compatible artist + duration within 4s
         visited = [False] * len(candidates)
         for i, base in enumerate(candidates):
@@ -553,7 +598,7 @@ def detect_duplicates(
             cluster = [base]
             visited[i] = True
             base_dur = float(base.get("duration") or 0)
-            base_art = extract_primary_artist(base.get("artist", ""), base.get("album_artist", ""), aliases).lower()
+            base_art = cand_arts[i]
             for j in range(i + 1, len(candidates)):
                 if visited[j]:
                     continue
@@ -561,7 +606,7 @@ def detect_duplicates(
                 other_dur = float(other.get("duration") or 0)
                 if base_dur > 0 and other_dur > 0 and abs(base_dur - other_dur) > 4.0:
                     continue
-                other_art = extract_primary_artist(other.get("artist", ""), other.get("album_artist", ""), aliases).lower()
+                other_art = cand_arts[j]
                 if (
                     base_art == other_art
                     or base_art in GENERIC_ARTISTS

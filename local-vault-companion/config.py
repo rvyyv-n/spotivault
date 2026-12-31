@@ -8,17 +8,26 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from platform_utils import atomic_replace, normalize_path, path_key
 
 _CONFIG_LOCK = threading.RLock()
+_CONFIG_CACHE_KEY: tuple[str, int | None, int | None, str] | None = None
+_CONFIG_CACHE_VAL: dict[str, Any] | None = None
+_CONFIG_MISSING_TS: float = 0.0
+_MISSING_CONFIG_CACHE_TTL = 15.0
 
 CONFIG_DIR = Path.home() / ".config" / "spicetify-local-vault"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 ART_CACHE_DIR = CONFIG_DIR / "art-cache"
 DB_FILE = CONFIG_DIR / "library.db"
+UPDATE_CACHE_FILE = CONFIG_DIR / "update-cache.json"
+
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "rvyyv-n/spotivault"
 
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Music" / "Spotify Local Files"
 DEFAULT_PORT = 48721
@@ -56,6 +65,7 @@ def parse_spotify_prefs_local_dirs(content: str, *, check_exists: bool = True) -
     """Parse local-files directories from a Spotify prefs file across Windows, macOS, and Linux."""
     detected: list[str] = []
     seen_keys: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
     for match in re.finditer(r'local-files\.[^=]+="([^"]+)"', content or ""):
         raw = match.group(1)
         for candidate in raw.split(","):
@@ -74,9 +84,22 @@ def parse_spotify_prefs_local_dirs(content: str, *, check_exists: bool = True) -
                 continue
             norm = normalize_path(candidate) if (check_exists or os.path.isabs(candidate)) else candidate
             key = path_key(norm) if os.path.isabs(norm) else norm.lower()
-            if key not in seen_keys:
-                seen_keys.add(key)
-                detected.append(norm)
+            if key in seen_keys:
+                continue
+            inode_key: tuple[int, int] | None = None
+            if check_exists:
+                try:
+                    st = os.stat(norm)
+                    if st.st_ino:
+                        inode_key = (st.st_dev, st.st_ino)
+                except OSError:
+                    inode_key = None
+                if inode_key is not None and inode_key in seen_inodes:
+                    continue
+            seen_keys.add(key)
+            if inode_key is not None:
+                seen_inodes.add(inode_key)
+            detected.append(norm)
     return detected
 
 
@@ -323,10 +346,7 @@ def _sanitize_cookie_settings(cfg: dict[str, Any]) -> None:
     cfg["yt_cookies_file"] = normalize_path(raw_file) if raw_file else ""
 
 
-def default_config() -> dict[str, Any]:
-    detected = detect_spotify_local_dirs()
-    primary = detected[0] if detected else normalize_path(DEFAULT_DOWNLOAD_DIR)
-    primary, watched = _normalize_watched_dirs(primary, [primary, *detected])
+def _base_default_config(primary: str, watched: list[str]) -> dict[str, Any]:
     return {
         "host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
@@ -356,6 +376,29 @@ def default_config() -> dict[str, Any]:
     }
 
 
+def default_config() -> dict[str, Any]:
+    detected = detect_spotify_local_dirs()
+    primary = detected[0] if detected else normalize_path(DEFAULT_DOWNLOAD_DIR)
+    primary, watched = _normalize_watched_dirs(primary, [primary, *detected])
+    return _base_default_config(primary, watched)
+
+
+def _copy_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    out = dict(cfg)
+    out["watched_dirs"] = list(cfg.get("watched_dirs") or [])
+    out["artist_aliases"] = dict(cfg.get("artist_aliases") or {})
+    return out
+
+
+def clear_config_cache() -> None:
+    """Clear the in-memory config cache (primarily for tests)."""
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_VAL, _CONFIG_MISSING_TS
+    with _CONFIG_LOCK:
+        _CONFIG_CACHE_KEY = None
+        _CONFIG_CACHE_VAL = None
+        _CONFIG_MISSING_TS = 0.0
+
+
 def ensure_dirs(cfg: dict[str, Any]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -370,17 +413,45 @@ def ensure_dirs(cfg: dict[str, Any]) -> None:
 
 
 def load_config() -> dict[str, Any]:
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_VAL, _CONFIG_MISSING_TS
     with _CONFIG_LOCK:
-        defaults = default_config()
+        cfg_file = CONFIG_FILE
+        try:
+            st = cfg_file.stat()
+            cache_key: tuple[str, int | None, int | None, str] = (
+                str(cfg_file),
+                st.st_mtime_ns,
+                st.st_size,
+                str(DEFAULT_DOWNLOAD_DIR),
+            )
+            file_exists = True
+        except OSError:
+            cache_key = (str(cfg_file), None, None, str(DEFAULT_DOWNLOAD_DIR))
+            file_exists = False
+
+        if _CONFIG_CACHE_KEY == cache_key and _CONFIG_CACHE_VAL is not None:
+            if file_exists or (time.monotonic() - _CONFIG_MISSING_TS) < _MISSING_CONFIG_CACHE_TTL:
+                return _copy_config(_CONFIG_CACHE_VAL)
+
+        saved: dict[str, Any] | None = None
         saved_has_aliases = False
-        if CONFIG_FILE.exists():
+        if file_exists:
             try:
-                saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-                if isinstance(saved, dict):
+                parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    saved = parsed
                     saved_has_aliases = "artist_aliases" in saved and isinstance(saved["artist_aliases"], dict)
-                    defaults.update(saved)
             except (OSError, json.JSONDecodeError):
-                pass
+                saved = None
+
+        # Only probe Spotify prefs directories on disk if config.json lacks download_dir/watched_dirs
+        if saved is not None and str(saved.get("download_dir") or "").strip() and isinstance(saved.get("watched_dirs"), list) and saved.get("watched_dirs"):
+            defaults = _base_default_config(str(saved["download_dir"]), list(saved["watched_dirs"]))
+            defaults.update(saved)
+        else:
+            defaults = default_config()
+            if saved is not None:
+                defaults.update(saved)
 
         # Normalize & deduplicate paths across OS case/slash rules
         raw_ready = str(defaults.get("spotify_ready_dir") or "").strip()
@@ -402,6 +473,10 @@ def load_config() -> dict[str, Any]:
         _sanitize_cookie_settings(defaults)
 
         ensure_dirs(defaults)
+        _CONFIG_CACHE_KEY = cache_key
+        _CONFIG_CACHE_VAL = _copy_config(defaults)
+        if not file_exists:
+            _CONFIG_MISSING_TS = time.monotonic()
         return defaults
 
 
@@ -462,4 +537,12 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
+        global _CONFIG_CACHE_KEY, _CONFIG_CACHE_VAL
+        try:
+            st = CONFIG_FILE.stat()
+            _CONFIG_CACHE_KEY = (str(CONFIG_FILE), st.st_mtime_ns, st.st_size, str(DEFAULT_DOWNLOAD_DIR))
+            _CONFIG_CACHE_VAL = _copy_config(current)
+        except OSError:
+            _CONFIG_CACHE_KEY = None
+            _CONFIG_CACHE_VAL = None
         return current

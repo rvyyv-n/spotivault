@@ -183,6 +183,36 @@ class TestPlatformUtils(unittest.TestCase):
         parsed = lv_config.parse_spotify_prefs_local_dirs(prefs_text, check_exists=True)
         self.assertEqual(len(parsed), 2)
 
+        # Case-insensitive APFS-style dedup: case-preserving path_key with matching (st_dev, st_ino)
+        # must collapse case variants, while distinct inodes on case-sensitive filesystems stay separate.
+        apfs_prefs = 'local-files.sources="/Users/alice/MusicOne, /Users/alice/MusicTwo, /Users/alice/musicone"\n'
+        fake_stat_same = {
+            "/Users/alice/MusicOne": os.stat_result((0, 101, 7, 1, 0, 0, 0, 0, 0, 0)),
+            "/Users/alice/musicone": os.stat_result((0, 101, 7, 1, 0, 0, 0, 0, 0, 0)),
+            "/Users/alice/MusicTwo": os.stat_result((0, 202, 7, 1, 0, 0, 0, 0, 0, 0)),
+        }
+        with mock.patch.object(lv_config, "normalize_path", side_effect=lambda p: str(p)), mock.patch.object(
+            lv_config, "path_key", side_effect=lambda p: str(p)
+        ), mock.patch.object(lv_config.os.path, "isdir", return_value=True), mock.patch.object(
+            lv_config.os.path, "isabs", return_value=True
+        ), mock.patch.object(
+            lv_config.os, "stat", side_effect=lambda p: fake_stat_same[p]
+        ):
+            parsed_apfs = lv_config.parse_spotify_prefs_local_dirs(apfs_prefs, check_exists=True)
+            self.assertEqual(parsed_apfs, ["/Users/alice/MusicOne", "/Users/alice/MusicTwo"])
+
+        fake_stat_distinct = dict(fake_stat_same)
+        fake_stat_distinct["/Users/alice/musicone"] = os.stat_result((0, 303, 7, 1, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(lv_config, "normalize_path", side_effect=lambda p: str(p)), mock.patch.object(
+            lv_config, "path_key", side_effect=lambda p: str(p)
+        ), mock.patch.object(lv_config.os.path, "isdir", return_value=True), mock.patch.object(
+            lv_config.os.path, "isabs", return_value=True
+        ), mock.patch.object(
+            lv_config.os, "stat", side_effect=lambda p: fake_stat_distinct[p]
+        ):
+            parsed_case_sensitive = lv_config.parse_spotify_prefs_local_dirs(apfs_prefs, check_exists=True)
+            self.assertEqual(len(parsed_case_sensitive), 3)
+
         # Synthetic non-existence check for Windows, unescaped UNC, escaped UNC, and POSIX paths
         raw_prefs = (
             'local-files.sources="C:\\\\Users\\\\Alice\\\\Music\\\\Local, D:/Beats, \\\\nas\\music, /Users/bob/Music, relative/bad"\n'

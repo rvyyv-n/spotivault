@@ -155,12 +155,12 @@
       "html.lv-lyrics-open #lv-local-lyrics-btn {",
       "  color: var(--spice-button, var(--spice-accent, #fa2d48)) !important;",
       "}",
-      '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) .main-trackList-rowSubTitle,',
-      '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) [aria-colindex="3"] span {',
+      '.main-trackList-trackListRow:hover:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) .main-trackList-rowSubTitle,',
+      '.main-trackList-trackListRow:hover:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) [aria-colindex="3"] span {',
       "  cursor: pointer !important;",
       "}",
-      '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) .main-trackList-rowSubTitle:hover,',
-      '.main-trackList-trackListRow:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) [aria-colindex="3"] span:hover {',
+      '.main-trackList-trackListRow:hover:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) .main-trackList-rowSubTitle:hover,',
+      '.main-trackList-trackListRow:hover:not(:has(a[href*="/artist/"])):not(:has(a[href*="/track/"])) [aria-colindex="3"] span:hover {',
       "  text-decoration: underline !important;",
       "  color: var(--spice-text, currentColor) !important;",
       "}",
@@ -904,12 +904,19 @@
 
   const SEEK_UI_SELECTOR =
     '[data-testid="playback-progressbar"], [data-testid="progress-bar"], .playback-bar, [role="slider"], [data-testid*="seek"]';
+  const NOW_PLAYING_BAR_SELECTOR = '[data-testid="now-playing-bar"], .Root__now-playing-bar, footer';
 
-  // Mark intentional pointer scrubbing / seek button clicks so our media-key seek interceptor never interferes
+  function isNearNowPlayingBar(e) {
+    if (e.target?.closest?.(NOW_PLAYING_BAR_SELECTOR)) return true;
+    const vh = typeof window !== "undefined" ? window.innerHeight || 0 : 0;
+    return vh > 0 && typeof e.clientY === "number" && e.clientY >= vh - 140;
+  }
+
+  // Mark intentional pointer scrubbing / seek button clicks so our macOS media-key seek interceptor never interferes
   document.addEventListener(
     "pointerup",
     (e) => {
-      if (e.target?.closest?.(SEEK_UI_SELECTOR)) {
+      if (IS_MACOS && e.target?.closest?.(SEEK_UI_SELECTOR)) {
         _lastPointerSeekAt = Date.now();
       }
     },
@@ -920,7 +927,7 @@
   document.addEventListener(
     "click",
     (e) => {
-      if (e.target?.closest?.(SEEK_UI_SELECTOR)) {
+      if (IS_MACOS && e.target?.closest?.(SEEK_UI_SELECTOR)) {
         _lastPointerSeekAt = Date.now();
         return;
       }
@@ -938,11 +945,11 @@
   document.addEventListener(
     "pointerdown",
     (e) => {
-      if (e.target?.closest?.(SEEK_UI_SELECTOR)) {
+      if (IS_MACOS && e.target?.closest?.(SEEK_UI_SELECTOR)) {
         _lastPointerSeekAt = Date.now();
         return;
       }
-      if (e.button !== 0) return;
+      if (e.button !== 0 || !isNearNowPlayingBar(e)) return;
       const st = Spicetify.Platform?.PlayerAPI?.getState?.();
       if (!isCurrentTrackLocal(st)) return;
       const btns = document.querySelectorAll(
@@ -1181,12 +1188,15 @@
     return `${String(artist || "").trim().toLowerCase()}::${String(title || "").trim().toLowerCase()}`;
   }
 
+  let _prewarmDebounceTimer = null;
+
   function storeLyricsCache(key, uri, payload) {
     const cache = window.__LV_LYRICS_CACHE__;
     if (!(cache instanceof Map) || !payload) return;
-    if (cache.size > 40) {
+    while (cache.size >= 40) {
       const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+      if (oldest === undefined) break;
+      cache.delete(oldest);
     }
     if (key) cache.set(key, payload);
     if (uri) cache.set(uri, payload);
@@ -1305,13 +1315,18 @@
       }
 
       clearTimeout(_rightArtistTagTimer);
+      clearTimeout(_prewarmDebounceTimer);
       if (isLocal) {
         tagRightSidebarLocalArtistNodes(st);
-        // Background pre-warm so clicking the Lyrics mic opens in 0ms (no spinner!)
-        if (item) prewarmLyricsForItem(item);
-        if ((Spicetify.Platform?.History?.location?.pathname || "") === "/local-vault/lyrics") {
-          prewarmNextQueueTrack(curUri);
-        }
+        // Debounced background pre-warm (450ms) so rapid skipping doesn't fire a burst of lyrics fetches
+        const itemSnap = item;
+        const uriSnap = curUri;
+        _prewarmDebounceTimer = setTimeout(() => {
+          if (itemSnap) prewarmLyricsForItem(itemSnap);
+          if ((Spicetify.Platform?.History?.location?.pathname || "") === "/local-vault/lyrics") {
+            prewarmNextQueueTrack(uriSnap);
+          }
+        }, 450);
         _rightArtistTagTimer = setTimeout(() => {
           const latest = Spicetify.Platform?.PlayerAPI?.getState?.();
           tagRightSidebarLocalArtistNodes(latest);
@@ -1500,7 +1515,7 @@
 
       // Case 0: Spotify's native Now Playing bar Lyrics button while a local track is playing
       let lyricsBtn = e.target?.closest?.('[data-testid="lyrics-button"]');
-      if (!lyricsBtn && document.documentElement.classList.contains("lv-playing-local")) {
+      if (!lyricsBtn && document.documentElement.classList.contains("lv-playing-local") && isNearNowPlayingBar(e)) {
         const candidate = document.querySelector('[data-testid="lyrics-button"]');
         if (candidate && candidate.disabled) {
           const r = candidate.getBoundingClientRect();

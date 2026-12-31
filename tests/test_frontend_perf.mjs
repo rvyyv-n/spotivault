@@ -278,6 +278,13 @@ function testSpicetifyModularBundle() {
     "Right-sidebar artist click fallback must not match bare <aside> (Spotify's Now Playing bar is an <aside>)"
   );
 
+  // Verify passive update-check invariant: /api/update-check must never be polled inside setInterval
+  assert.ok(combined.includes("/api/update-check"), "Frontend must integrate passive /api/update-check");
+  const intervalBlocks = [...combined.matchAll(/setInterval\s*\([\s\S]{0,600}?\)/g)].map((m) => m[0]);
+  for (const blk of intervalBlocks) {
+    assert.ok(!blk.includes("/api/update-check"), "Passive /api/update-check must never be polled in setInterval");
+  }
+
   console.log(`PASS: Spicetify CustomApp modular bundle (${fileNames.join(" + ")}) verified with 0 collisions/TDZ errors`);
 }
 
@@ -759,6 +766,143 @@ async function testSpotifyPaginationPast1000() {
   console.log("PASS: Spotify library pagination loads 1,250+ tracks across multiple pages");
 }
 
+async function testV2Pass2FrontendPerfAndVirtualization() {
+  const appDir = path.join(repoRoot, "spicetify-apps/local-vault");
+  const uiSrc = fs.readFileSync(path.join(appDir, "ui-primitives.js"), "utf8");
+  const apiSrc = fs.readFileSync(path.join(appDir, "api-and-spotify.js"), "utf8");
+  const qdSrc = fs.readFileSync(path.join(repoRoot, "spicetify-extensions/local-vault-quickdrop.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(appDir, "style.css"), "utf8");
+
+  // 1. Verify computeVirtualWindow bounds ~35-45 DOM rows for 15,000-track library
+  const helperStart = uiSrc.indexOf("function findActiveLyricIndex(");
+  const helperEnd = uiSrc.indexOf("function findScrollContainer(");
+  assert.ok(helperStart > 0 && helperEnd > helperStart, "Could not locate virtualization/lyrics helpers in ui-primitives.js");
+  const vMod = { exports: {} };
+  vm.runInNewContext(
+    `${uiSrc.slice(helperStart, helperEnd)}\nmodule.exports = { findActiveLyricIndex, computeVirtualWindow };`,
+    { module: vMod }
+  );
+  const { findActiveLyricIndex, computeVirtualWindow } = vMod.exports;
+
+  const winTop = computeVirtualWindow(15000, 0, 900, 54, 10);
+  assert.equal(winTop.start, 0);
+  assert.equal(winTop.end, 27); // ceil(900/54)=17 + 10 overscan
+  assert.equal(winTop.padTop, 0);
+  assert.equal(winTop.padBottom, (15000 - 27) * 54);
+
+  const winMid = computeVirtualWindow(15000, 5000 * 54, 900, 54, 10);
+  assert.equal(winMid.start, 4990);
+  assert.equal(winMid.end, 5027);
+  assert.equal(winMid.end - winMid.start, 37, "Middle scroll window should mount ~37 rows (within 35-45 target)");
+  assert.equal(winMid.padTop, 4990 * 54);
+  assert.equal(winMid.padBottom, (15000 - 5027) * 54);
+
+  const winEnd = computeVirtualWindow(15000, 14995 * 54, 900, 54, 10);
+  assert.equal(winEnd.end, 15000);
+  assert.equal(winEnd.padBottom, 0);
+
+  // Overscrolled list shrink (e.g. scrolled to row 5000 then filtered down to 200 tracks) must clamp safely
+  const winShrink = computeVirtualWindow(200, 5000 * 54, 900, 54, 10);
+  assert.ok(winShrink.start < winShrink.end && winShrink.end === 200, "Shrunk list must still mount tail rows");
+  assert.equal(winShrink.padBottom, 0);
+
+  // 2. Verify findActiveLyricIndex binary search (including Pass 3 timing offset & 00:00.00 clamp)
+  const lyricLines = [
+    { time_ms: 1000, text: "Line 1" },
+    { time_ms: 4000, text: "Line 2" },
+    { time_ms: 9500, text: "Line 3" },
+  ];
+  assert.equal(findActiveLyricIndex(lyricLines, 500), -1);
+  assert.equal(findActiveLyricIndex(lyricLines, 1000), 0);
+  assert.equal(findActiveLyricIndex(lyricLines, 3999), 0);
+  assert.equal(findActiveLyricIndex(lyricLines, 4000), 1);
+  assert.equal(findActiveLyricIndex(lyricLines, 20000), 2);
+  // +500ms offset shifts 4000 -> 4500ms (so at 4200ms we're still on Line 1)
+  assert.equal(findActiveLyricIndex(lyricLines, 4200, 500), 0);
+  assert.equal(findActiveLyricIndex(lyricLines, 4500, 500), 1);
+  // -1500ms offset clamps 1000ms to 0ms (Line 1 active immediately at 0ms) and shifts 4000 -> 2500ms
+  assert.equal(findActiveLyricIndex(lyricLines, 0, -1500), 0);
+  assert.equal(findActiveLyricIndex(lyricLines, 2500, -1500), 1);
+
+  // Verify Pass 3 UI integrations exist and preserve zero-idle-polling invariants
+  const addSrc = fs.readFileSync(path.join(appDir, "add-music.js"), "utf8");
+  const idxSrc = fs.readFileSync(path.join(appDir, "index.js"), "utf8");
+  assert.ok(addSrc.includes("splitChapters") && addSrc.includes("chapterDrafts"), "Add Music must support YouTube chapter auto-splitting");
+  assert.ok(idxSrc.includes("/api/lyrics/prefetch") && idxSrc.includes("Pre-fetch Missing Lyrics"), "Menus must expose Bulk Pre-fetch Missing Lyrics");
+  assert.ok(uiSrc.includes("/lyrics/shift") && uiSrc.includes("lv-lyrics-offset-bar"), "Live Lyrics must expose ±0.5s timing offset adjuster");
+
+  // 3. Verify Icon caches static SVG path elements (1 createElement per render after first call)
+  const iconStart = uiSrc.indexOf("const ICON_SVG_STYLE =");
+  const iconEnd = uiSrc.indexOf("function SafeArt(");
+  assert.ok(iconStart > 0 && iconEnd > iconStart, "Could not locate Icon in ui-primitives.js");
+  let createElCalls = 0;
+  const iconMod = { exports: {} };
+  vm.runInNewContext(
+    `function getReact() { return { createElement(t, p, ...c) { _count(); return { type: t, props: p, children: c }; } }; }\n${uiSrc.slice(iconStart, iconEnd)}\nmodule.exports = { Icon };`,
+    { module: iconMod, _count: () => { createElCalls++; } }
+  );
+  iconMod.exports.Icon({ name: "play", size: 15 });
+  const afterWarm = createElCalls;
+  for (let i = 0; i < 50; i++) {
+    iconMod.exports.Icon({ name: i % 2 === 0 ? "play" : "settings", size: 15 });
+  }
+  assert.equal(createElCalls - afterWarm, 50, "Warm Icon renders must call createElement exactly once per icon");
+
+  // 4. Verify module-level library cache, sessionStorage >4000 track guard, and ETag/304 identity preservation
+  const cacheStart = apiSrc.indexOf("const LIBRARY_CACHE_KEY =");
+  assert.ok(cacheStart > 0, "Could not locate cache helpers in api-and-spotify.js");
+  const storageMap = new Map();
+  let lastFetchHeaders = null;
+  let mockStatus = 200;
+  let mockEtag = '"lv-1-abc"';
+  let mockPayload = { ok: true, library_version: 1, tracks: [{ id: "t1", title: "One" }], albums: [], artists: [], stats: { total_size: 100 } };
+  const cacheMod = { exports: {} };
+  vm.runInNewContext(
+    `const API_BASE = "http://127.0.0.1:48721";\n${apiSrc.slice(cacheStart)}\nmodule.exports = { readCachedLibrary, writeCachedLibrary, fetchLibrarySnapshot, MAX_SESSION_STORAGE_TRACKS };`,
+    {
+      module: cacheMod,
+      sessionStorage: {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, String(v)),
+        removeItem: (k) => storageMap.delete(k),
+      },
+      fetch: async (_url, opts) => {
+        lastFetchHeaders = opts?.headers || {};
+        return {
+          status: mockStatus,
+          ok: mockStatus >= 200 && mockStatus < 300,
+          headers: { get: (h) => (h.toLowerCase() === "etag" ? mockEtag : null) },
+          json: async () => mockPayload,
+        };
+      },
+    }
+  );
+  const first = await cacheMod.exports.fetchLibrarySnapshot();
+  assert.equal(first.notModified, false);
+  assert.equal(first.etag, '"lv-1-abc"');
+  assert.equal(storageMap.has("lv-library-cache-v2"), true);
+
+  // 304 Not Modified must send If-None-Match and preserve exact object identity
+  mockStatus = 304;
+  const second = await cacheMod.exports.fetchLibrarySnapshot();
+  assert.equal(lastFetchHeaders["If-None-Match"], '"lv-1-abc"');
+  assert.equal(second.notModified, true);
+  assert.equal(second.library, first.library, "304 refresh must preserve exact library object reference");
+
+  // Large library (>4000 tracks) stays in module memory and clears sessionStorage without throwing
+  const bigTracks = Array.from({ length: cacheMod.exports.MAX_SESSION_STORAGE_TRACKS + 50 }, (_, i) => ({ id: `t${i}` }));
+  cacheMod.exports.writeCachedLibrary({ library_version: 2, tracks: bigTracks, albums: [], artists: [], stats: {} });
+  assert.equal(storageMap.has("lv-library-cache-v2"), false, ">4000 tracks must skip sessionStorage quota overflow");
+  assert.equal(cacheMod.exports.readCachedLibrary().tracks.length, bigTracks.length, "Module memory cache must still serve >4000 tracks");
+
+  // 5. Verify Quick-Drop & CSS perf invariants
+  assert.ok(qdSrc.includes(".main-trackList-trackListRow:hover:not(:has("), "Quick-Drop :has() rule must be hover-scoped");
+  assert.ok(qdSrc.includes("while (cache.size >= 40)"), "Quick-Drop lyrics cache eviction must use while loop");
+  assert.ok(!cssSrc.includes("-webkit-backdrop-filter: blur(16px)"), ".lv-nav-chip must use var(--lv-blur-ctl) instead of hardcoded blur");
+
+  console.log("PASS: v2 Pass 2 virtualization, Icon cache, ETag/304 identity, sessionStorage quota cap, and Quick-Drop/CSS perf verified");
+}
+
 testQuickDropUpdateMemoization();
 testSpicetifyModularBundle();
 testLocalVaultRoutes();
@@ -766,3 +910,4 @@ await testQuickDropKeyboardAndMediaKeySkip();
 testUnicodeNormKeyAndWindowsPaths();
 await testQuickDropWindowsMediaKeyGating();
 await testSpotifyPaginationPast1000();
+await testV2Pass2FrontendPerfAndVirtualization();

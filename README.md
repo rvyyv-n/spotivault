@@ -9,6 +9,7 @@
 Import folders or paste streaming links for clean tags, cover art, album pages, and live lyrics.
 
 <p>
+  <a href="https://github.com/rvyyv-n/spotivault/actions/workflows/ci.yml"><img src="https://github.com/rvyyv-n/spotivault/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-181B18?style=flat-square" alt="Platform: Windows, macOS, Linux">
   <img src="https://img.shields.io/badge/Spicetify-2.46%2B-2EE671?style=flat-square" alt="Spicetify 2.46+">
   <img src="https://img.shields.io/badge/companion-Python%20stdlib%20only-30D158?style=flat-square" alt="Zero-Dependency Python Companion">
@@ -153,7 +154,7 @@ Spotify Sidebar App & Quick-Drop Extension  <──>  Local Companion (127.0.0.1
 ```
 
 - **Local-only background service:** The installer registers a background companion (`SpicetifyLocalVaultCompanion` on Windows, LaunchAgent on macOS, `systemd --user` on Linux) bound strictly to `127.0.0.1:48721`—never exposed to your network unless you explicitly open a temporary Wi-Fi QR transfer.
-- **Zero telemetry:** Nothing phones home. Outbound requests happen only for URLs you download, lyrics lookups, free metadata/artwork searches, or an AI provider API key you configure in Settings.
+- **Zero telemetry:** Nothing phones home. Outbound requests happen only for URLs you download, lyrics lookups, free metadata/artwork searches, an AI provider API key you configure in Settings, or a cached (24h TTL) GitHub Releases version check when you open Settings or return to the app.
 
 ## Reference & Help
 

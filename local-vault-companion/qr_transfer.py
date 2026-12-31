@@ -395,17 +395,24 @@ class _EphemeralTransferSession:
             shutil.rmtree(tdir, ignore_errors=True)
 
 
-def cleanup_stale_transfer_dirs(max_age_seconds: int = 900) -> int:
+def cleanup_stale_transfer_dirs(
+    max_age_seconds: int = 900,
+    *,
+    exclude_dirs: set[Path] | None = None,
+) -> int:
     """Remove orphaned `spotivault-qr-*` temp directories left behind by crashes/forced stops."""
     removed = 0
     tmp_root = Path(tempfile.gettempdir())
     now = time.time()
+    excluded = {str(p.resolve()) for p in (exclude_dirs or set())}
     try:
         for entry in tmp_root.glob("spotivault-qr-*"):
             if not entry.is_dir():
                 continue
             try:
-                if (now - entry.stat().st_mtime) >= max_age_seconds:
+                if excluded and str(entry.resolve()) in excluded:
+                    continue
+                if max_age_seconds <= 0 or (now - entry.stat().st_mtime) >= max_age_seconds:
                     shutil.rmtree(entry, ignore_errors=True)
                     removed += 1
             except OSError:

@@ -42,6 +42,8 @@ function AddMusicView({
   const [selectedFormat, setSelectedFormat] = React.useState("best_spotify");
   const [metaDraft, setMetaDraft] = React.useState({ title: "", artist: "", album: "", album_artist: "", year: "", genre: "" });
   const [selectedEntries, setSelectedEntries] = React.useState({});
+  const [splitChapters, setSplitChapters] = React.useState(false);
+  const [chapterDrafts, setChapterDrafts] = React.useState([]);
   const EMPTY_PROBE_AI = {
     status: "idle",
     provider: "",
@@ -358,6 +360,8 @@ function AddMusicView({
     probeReqIdRef.current += 1;
     probeDirtyRef.current = new Set();
     setProbeAi(EMPTY_PROBE_AI);
+    setSplitChapters(false);
+    setChapterDrafts([]);
     setProbing(true);
     setProbeResult(null);
     try {
@@ -377,6 +381,18 @@ function AddMusicView({
         const map = {};
         for (const e of p.entries) map[e.index] = true;
         setSelectedEntries(map);
+      } else if (Array.isArray(p.chapters) && p.chapters.length >= 2) {
+        setChapterDrafts(
+          p.chapters.map((ch, idx) => ({
+            index: ch.index || idx + 1,
+            enabled: true,
+            track_number: ch.track_number || idx + 1,
+            title: ch.title || `Track ${idx + 1}`,
+            start_time: ch.start_time,
+            end_time: ch.end_time,
+            duration: ch.duration || Math.max(0, (ch.end_time || 0) - (ch.start_time || 0)),
+          }))
+        );
       }
       if (p.catalog_verified) {
         // Streaming catalog links (Qobuz, Tidal, Apple Music, Deezer, Spotify) already carry clean metadata & art
@@ -427,6 +443,42 @@ function AddMusicView({
         const res = await api("/api/download", { method: "POST", body: JSON.stringify({ items }) });
         setJobs((prev) => [...(res.jobs || []).reverse(), ...prev]);
         notify(`Queued ${plural(items.length, "track")}`);
+      } else if (splitChapters && chapterDrafts.length >= 2) {
+        const pickedChapters = chapterDrafts
+          .filter((ch) => ch.enabled)
+          .map((ch, idx) => ({
+            title: String(ch.title || "").trim() || `Track ${idx + 1}`,
+            track_number: Math.max(1, Number(ch.track_number) || idx + 1),
+            start_time: ch.start_time,
+            end_time: ch.end_time,
+          }))
+          .sort((a, b) => a.track_number - b.track_number || a.start_time - b.start_time);
+        if (!pickedChapters.length) return notify("Select at least one chapter", true);
+        const albRaw = String(metaDraft.album || "").trim();
+        const splitAlbum =
+          albRaw && !["single", "singles", "unknown album"].includes(albRaw.toLowerCase())
+            ? albRaw
+            : metaDraft.title || probeResult.title || "Album";
+        const res = await api("/api/download", {
+          method: "POST",
+          body: JSON.stringify({
+            url: probeResult.url,
+            format_choice: selectedFormat,
+            raw_title: probeResult.raw_title || probeResult.title,
+            title: splitAlbum,
+            artist: metaDraft.artist || probeResult.artist,
+            album: splitAlbum,
+            album_artist: metaDraft.album_artist || metaDraft.artist || probeResult.artist,
+            year: metaDraft.year,
+            genre: metaDraft.genre,
+            thumbnail: probeAi.chosenArtUrl || probeResult.thumbnail,
+            fallback_artwork_url: probeAi.chosenArtThumb || probeResult.fallback_artwork_url || probeResult.thumbnail || "",
+            chapters: pickedChapters,
+            auto_ai_tag: false,
+          }),
+        });
+        if (res.job) setJobs((prev) => [res.job, ...prev]);
+        notify(`Downloading & splitting "${splitAlbum}" into ${plural(pickedChapters.length, "track")}`);
       } else {
         const res = await api("/api/download", {
           method: "POST",
@@ -452,6 +504,8 @@ function AddMusicView({
       probeReqIdRef.current += 1;
       setProbeResult(null);
       setProbeAi(EMPTY_PROBE_AI);
+      setSplitChapters(false);
+      setChapterDrafts([]);
       setUrlInput("");
     } catch (err) {
       notify(err.message, true);
@@ -1975,6 +2029,125 @@ function AddMusicView({
               )
             ),
 
+          probeResult.kind !== "playlist" &&
+            chapterDrafts.length >= 2 &&
+            (() => {
+              const enabledCount = chapterDrafts.filter((c) => c.enabled).length;
+              return h(
+                "div",
+                { className: "lv-chapter-section" },
+                h(
+                  "div",
+                  { className: "lv-chapter-head" },
+                  h(
+                    "div",
+                    { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } },
+                    h("span", { style: { fontSize: 13, fontWeight: 600 } }, `${chapterDrafts.length} chapters detected`),
+                    h(
+                      "span",
+                      { style: { fontSize: 12, color: "var(--lv-subtext)" } },
+                      splitChapters
+                        ? `${enabledCount} of ${chapterDrafts.length} selected · shared album artwork & tags`
+                        : "Split this video into individual tagged album tracks via FFmpeg"
+                    )
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: `lv-btn lv-btn-sm ${splitChapters ? "lv-btn-primary" : "lv-btn-soft"}`,
+                      onClick: () => {
+                        const next = !splitChapters;
+                        setSplitChapters(next);
+                        if (next) {
+                          const curAlb = String(metaDraft.album || "").trim().toLowerCase();
+                          if (!curAlb || curAlb === "single" || curAlb === "singles") {
+                            probeDirtyRef.current.add("album");
+                            setMetaDraft((prev) => ({ ...prev, album: prev.title || probeResult.title || "Album" }));
+                          }
+                        }
+                      },
+                    },
+                    splitChapters ? `Split into ${enabledCount} Tracks ✓` : `Split into ${chapterDrafts.length} Tracks`
+                  )
+                ),
+                splitChapters &&
+                  h(
+                    React.Fragment,
+                    null,
+                    h(
+                      "div",
+                      { style: { display: "flex", justifyContent: "flex-end", gap: 6, marginBottom: 6 } },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "lv-btn lv-btn-sm lv-btn-ghost",
+                          onClick: () => setChapterDrafts((prev) => prev.map((c) => ({ ...c, enabled: true }))),
+                        },
+                        "Select All"
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "lv-btn lv-btn-sm lv-btn-ghost",
+                          onClick: () => setChapterDrafts((prev) => prev.map((c) => ({ ...c, enabled: false }))),
+                        },
+                        "Clear"
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "lv-chapter-list" },
+                      chapterDrafts.map((ch, idx) =>
+                        h(
+                          "div",
+                          { key: ch.index, className: `lv-chapter-row ${ch.enabled ? "" : "muted"}` },
+                          h("input", {
+                            type: "checkbox",
+                            checked: Boolean(ch.enabled),
+                            onChange: (e) => {
+                              const checked = e.target.checked;
+                              setChapterDrafts((prev) => prev.map((item, i) => (i === idx ? { ...item, enabled: checked } : item)));
+                            },
+                          }),
+                          h("input", {
+                            type: "number",
+                            min: 1,
+                            max: 999,
+                            className: "lv-input lv-chapter-num",
+                            title: "Track number",
+                            value: ch.track_number,
+                            onChange: (e) => {
+                              const val = e.target.value;
+                              setChapterDrafts((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, track_number: val === "" ? "" : Math.max(1, parseInt(val, 10) || 1) } : item))
+                              );
+                            },
+                          }),
+                          h("input", {
+                            type: "text",
+                            className: "lv-input lv-chapter-title-input",
+                            placeholder: `Track ${idx + 1}`,
+                            value: ch.title,
+                            onChange: (e) => {
+                              const val = e.target.value;
+                              setChapterDrafts((prev) => prev.map((item, i) => (i === idx ? { ...item, title: val } : item)));
+                            },
+                          }),
+                          h(
+                            "span",
+                            { className: "lv-chapter-time" },
+                            `${formatDuration(ch.start_time)}–${formatDuration(ch.end_time)} · ${formatDuration(ch.duration)}`
+                          )
+                        )
+                      )
+                    )
+                  )
+              );
+            })(),
+
           h(
             "div",
             { style: { display: "flex", justifyContent: "flex-end", gap: 8 } },
@@ -1986,11 +2159,22 @@ function AddMusicView({
                   probeReqIdRef.current += 1;
                   setProbeResult(null);
                   setProbeAi(EMPTY_PROBE_AI);
+                  setSplitChapters(false);
+                  setChapterDrafts([]);
                 },
               },
               "Cancel"
             ),
-            h("button", { className: "lv-btn lv-btn-primary", onClick: handleQueueDownload }, h(Icon, { name: "download", size: 14 }), probeResult.kind === "playlist" ? "Download Selected" : "Download")
+            h(
+              "button",
+              { className: "lv-btn lv-btn-primary", onClick: handleQueueDownload },
+              h(Icon, { name: "download", size: 14 }),
+              probeResult.kind === "playlist"
+                ? "Download Selected"
+                : splitChapters && chapterDrafts.length >= 2
+                ? `Download & Split (${chapterDrafts.filter((c) => c.enabled).length} tracks)`
+                : "Download"
+            )
           )
         ),
 

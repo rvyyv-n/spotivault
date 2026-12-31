@@ -9,8 +9,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from platform_utils import get_shared_ssl_context
 
@@ -114,6 +115,52 @@ def _titles_match(expected_title: str, cand_title: str) -> bool:
     if ek == ck:
         return True
     return len(ek) >= 5 and len(ck) >= 5 and (ek in ck or ck in ek)
+
+
+def format_lrc_timestamp(time_ms: int | float) -> str:
+    """Format milliseconds into canonical LRC `[MM:SS.cc]`, clamped at `00:00.00`."""
+    clamped = max(0, int(round(time_ms)))
+    total_cs = (clamped + 5) // 10  # round to nearest centisecond
+    cs = total_cs % 100
+    total_secs = total_cs // 100
+    secs = total_secs % 60
+    mins = total_secs // 60
+    return f"[{mins:02d}:{secs:02d}.{cs:02d}]"
+
+
+def shift_lrc_timestamps(lrc_text: str | None, offset_ms: int | float) -> str:
+    """Shift every LRC timestamp token by `offset_ms`, clamping at `00:00.00`.
+
+    Preserves non-offset metadata tags, multi-timestamp lines, blank lines, and lyric text verbatim.
+    """
+    if not lrc_text:
+        return ""
+    delta = int(round(offset_ms))
+    out_lines: list[str] = []
+
+    def _replace_token(match: re.Match[str]) -> str:
+        mins = int(match.group(1))
+        secs = int(match.group(2))
+        frac = match.group(3) or "0"
+        if len(frac) == 1:
+            ms = int(frac) * 100
+        elif len(frac) == 2:
+            ms = int(frac) * 10
+        else:
+            ms = int(frac[:3])
+        orig_ms = (mins * 60 + secs) * 1000 + ms
+        return format_lrc_timestamp(max(0, orig_ms + delta))
+
+    for raw_line in lrc_text.splitlines():
+        stripped = raw_line.strip()
+        # Drop any embedded [offset:...] header when baking an explicit shift so players don't double-apply
+        if stripped.lower().startswith("[offset:") and stripped.endswith("]"):
+            continue
+        if _LRC_TS_TOKEN_RE.search(raw_line):
+            out_lines.append(_LRC_TS_TOKEN_RE.sub(_replace_token, raw_line))
+        else:
+            out_lines.append(raw_line)
+    return "\n".join(out_lines)
 
 
 def parse_lrc_lines(synced_text: str | None) -> list[dict[str, Any]]:
@@ -682,6 +729,12 @@ def get_or_fetch_track_lyrics(
         else:
             with _MISS_LOCK:
                 _LRCLIB_MISS_CACHE[miss_key] = now
+                if len(_LRCLIB_MISS_CACHE) > 512:
+                    cutoff = now - _MISS_TTL_SECONDS
+                    for k in [mk for mk, ts in _LRCLIB_MISS_CACHE.items() if ts < cutoff]:
+                        _LRCLIB_MISS_CACHE.pop(k, None)
+                    while len(_LRCLIB_MISS_CACHE) > 512:
+                        _LRCLIB_MISS_CACHE.pop(next(iter(_LRCLIB_MISS_CACHE)), None)
             payload = enrich_lyrics_payload(sidecar)
         if own_ev is not None:
             with _INFLIGHT_LOCK:
@@ -694,3 +747,241 @@ def get_or_fetch_track_lyrics(
                 if _INFLIGHT_EVENTS.get(miss_key) is own_ev:
                     _INFLIGHT_EVENTS.pop(miss_key, None)
                     _INFLIGHT_RESULTS.pop(miss_key, None)
+
+
+# ---------------------------------------------------------------------------
+# Rate-Limited Background Bulk "Pre-fetch Missing Lyrics" Manager
+# ---------------------------------------------------------------------------
+
+class LyricsPrefetchJob:
+    """Async rate-limited background job that fills missing `.lrc` sidecars offline."""
+
+    def __init__(
+        self,
+        track_ids: list[str],
+        *,
+        label: str = "",
+        delay_seconds: float = 0.85,
+        force: bool = False,
+    ) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.track_ids = [str(tid) for tid in track_ids if tid]
+        self.label = label or f"Pre-fetch lyrics ({len(self.track_ids)} tracks)"
+        self.delay_seconds = max(0.0, float(delay_seconds))
+        self.force = bool(force)
+        self.status = "queued"  # queued | running | completed | error | cancelled
+        self.total = len(self.track_ids)
+        self.processed = 0
+        self.found = 0
+        self.skipped = 0
+        self.not_found = 0
+        self.failed = 0
+        self.progress = 0.0
+        self.current_title = ""
+        self.message = "Queued…"
+        self.errors: list[dict[str, Any]] = []
+        self.created_at = time.time()
+        self.completed_at: float | None = None
+        self._cancelled = False
+        self._cancel_event = threading.Event()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "status": self.status,
+            "total": self.total,
+            "processed": self.processed,
+            "found": self.found,
+            "skipped": self.skipped,
+            "not_found": self.not_found,
+            "failed": self.failed,
+            "progress": round(self.progress, 1),
+            "current_title": self.current_title,
+            "message": self.message,
+            "errors": self.errors[-25:],
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+        }
+
+
+class LyricsPrefetchManager:
+    """Rate-limited background manager matching ConversionManager lifecycle (progress + cancel)."""
+
+    MAX_HISTORY = 25
+
+    def __init__(
+        self,
+        get_track_fn: Callable[[str], dict[str, Any] | None],
+        *,
+        fetch_fn: Callable[..., dict[str, Any]] | None = None,
+        has_sidecar_fn: Callable[[str | Path], bool] | None = None,
+        default_delay_seconds: float = 0.85,
+        max_workers: int = 1,
+    ) -> None:
+        self._get_track_fn = get_track_fn
+        self._fetch_fn = fetch_fn or get_or_fetch_track_lyrics
+        self._has_sidecar_fn = has_sidecar_fn or (lambda p: bool(read_sidecar_lyrics(p).get("has_sidecar")))
+        self._default_delay = max(0.0, float(default_delay_seconds))
+        self._lock = threading.Lock()
+        self._jobs: dict[str, LyricsPrefetchJob] = {}
+        self._order: list[str] = []
+        self._sem = threading.Semaphore(max(1, max_workers))
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._jobs[jid].to_dict() for jid in reversed(self._order) if jid in self._jobs]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.to_dict() if job else None
+
+    def _prune_finished_locked(self) -> None:
+        finished = [
+            jid
+            for jid in self._order
+            if jid in self._jobs and self._jobs[jid].status in {"completed", "error", "cancelled"}
+        ]
+        if len(finished) <= self.MAX_HISTORY:
+            return
+        for jid in finished[: len(finished) - self.MAX_HISTORY]:
+            self._jobs.pop(jid, None)
+            if jid in self._order:
+                self._order.remove(jid)
+
+    def enqueue(
+        self,
+        track_ids: list[str],
+        *,
+        label: str = "",
+        delay_seconds: float | None = None,
+        force: bool = False,
+    ) -> LyricsPrefetchJob:
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for tid in track_ids or []:
+            s = str(tid or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_ids.append(s)
+        if not clean_ids:
+            raise ValueError("At least one track_id is required")
+
+        delay = self._default_delay if delay_seconds is None else max(0.0, float(delay_seconds))
+        job = LyricsPrefetchJob(clean_ids, label=label, delay_seconds=delay, force=force)
+        with self._lock:
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+            self._prune_finished_locked()
+        threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
+        return job
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            job._cancel_event.set()
+            if job.status in {"queued", "running"}:
+                job.status = "cancelled"
+                job.message = f"Cancelled ({job.found} found, {job.skipped} already had lyrics)"
+                job.completed_at = time.time()
+            return True
+
+    def remove(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job._cancelled = True
+            job._cancel_event.set()
+            self._jobs.pop(job_id, None)
+            if job_id in self._order:
+                self._order.remove(job_id)
+            return True
+
+    def _run_job(self, job: LyricsPrefetchJob) -> None:
+        with self._sem:
+            if job._cancelled:
+                return
+            job.status = "running"
+            total = max(1, job.total)
+            made_network_call = False
+            try:
+                for idx, tid in enumerate(job.track_ids, start=1):
+                    if job._cancelled:
+                        job.status = "cancelled"
+                        job.message = f"Cancelled after {job.processed}/{total}"
+                        job.completed_at = time.time()
+                        return
+
+                    track = self._get_track_fn(tid)
+                    title = (track or {}).get("title") or tid
+                    job.current_title = title
+                    audio_path = (track or {}).get("path") or ""
+
+                    if not track or not audio_path:
+                        job.skipped += 1
+                        job.processed = idx
+                        job.progress = (idx / total) * 100.0
+                        continue
+
+                    # Fast local skip without rate-limit delay when .lrc sidecar already exists
+                    if not job.force and self._has_sidecar_fn(audio_path):
+                        job.skipped += 1
+                        job.processed = idx
+                        job.progress = (idx / total) * 100.0
+                        job.message = f"Checking {idx}/{total}: {title} (has lyrics)"
+                        continue
+
+                    # Polite rate-limit pause between outbound lyrics requests (wakes instantly on cancel)
+                    if made_network_call and job.delay_seconds > 0:
+                        if job._cancel_event.wait(job.delay_seconds):
+                            job.status = "cancelled"
+                            job.message = f"Cancelled after {job.processed}/{total}"
+                            job.completed_at = time.time()
+                            return
+
+                    job.message = f"Fetching {idx}/{total}: {title}"
+                    made_network_call = True
+                    try:
+                        res = self._fetch_fn(
+                            track,
+                            auto_fetch=True,
+                            save_fetched=True,
+                            force_refetch=job.force,
+                        )
+                        if res and (res.get("has_sidecar") or res.get("synced_lyrics") or res.get("plain_lyrics")):
+                            job.found += 1
+                        else:
+                            job.not_found += 1
+                    except Exception as exc:
+                        job.failed += 1
+                        job.errors.append({"id": tid, "title": title, "error": str(exc)})
+
+                    job.processed = idx
+                    job.progress = (idx / total) * 100.0
+
+                if job._cancelled:
+                    job.status = "cancelled"
+                    job.completed_at = time.time()
+                    return
+
+                parts: list[str] = []
+                if job.found:
+                    parts.append(f"Saved {job.found}")
+                if job.skipped:
+                    parts.append(f"{job.skipped} already had lyrics")
+                if job.not_found:
+                    parts.append(f"{job.not_found} not found")
+                if job.failed:
+                    parts.append(f"{job.failed} failed")
+                job.status = "error" if (job.failed > 0 and job.found == 0 and job.skipped == 0 and job.not_found == 0) else "completed"
+                job.message = " · ".join(parts) or "Done"
+                job.progress = 100.0
+                job.completed_at = time.time()
+            finally:
+                with self._lock:
+                    self._prune_finished_locked()

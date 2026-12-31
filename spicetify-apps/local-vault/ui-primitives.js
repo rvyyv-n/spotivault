@@ -13,9 +13,13 @@ function Portal({ children }) {
 // ---------------------------------------------------------------------------
 // Minimal Stroke Icons
 // ---------------------------------------------------------------------------
-function Icon({ name, size = 15 }) {
+const ICON_SVG_STYLE = { flexShrink: 0 };
+let _ICON_PATHS_CACHE = null;
+
+function getIconPathsMap() {
+  if (_ICON_PATHS_CACHE) return _ICON_PATHS_CACHE;
   const h = getReact().createElement;
-  const paths = {
+  _ICON_PATHS_CACHE = {
     download: [
       h("path", { key: 1, d: "M12 3v12" }),
       h("path", { key: 2, d: "m7 10 5 5 5-5" }),
@@ -182,7 +186,12 @@ function Icon({ name, size = 15 }) {
       h("circle", { key: 6, cx: "15", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
     ],
   };
+  return _ICON_PATHS_CACHE;
+}
 
+function Icon({ name, size = 15 }) {
+  const h = getReact().createElement;
+  const paths = getIconPathsMap();
   return h(
     "svg",
     {
@@ -194,7 +203,7 @@ function Icon({ name, size = 15 }) {
       strokeWidth: 1.85,
       strokeLinecap: "round",
       strokeLinejoin: "round",
-      style: { flexShrink: 0 },
+      style: ICON_SVG_STYLE,
     },
     paths[name] || paths.music
   );
@@ -203,11 +212,9 @@ function Icon({ name, size = 15 }) {
 function SafeArt({ src, fallbackSrc = null, iconName = "music", iconSize = 24, className = "lv-cover-img" }) {
   const React = getReact();
   const h = React.createElement;
-  const [stage, setStage] = React.useState(0); // 0=src, 1=fallbackSrc, 2=icon
-
-  React.useEffect(() => {
-    setStage(0);
-  }, [src, fallbackSrc]);
+  const curKey = `${src || ""}\0${fallbackSrc || ""}`;
+  const [errState, setErrState] = React.useState({ key: "", stage: 0 });
+  const stage = errState.key === curKey ? errState.stage : 0; // 0=src, 1=fallbackSrc, 2=icon
 
   const activeSrc = stage === 0 ? src || fallbackSrc : stage === 1 && src && fallbackSrc && fallbackSrc !== src ? fallbackSrc : null;
   if (!activeSrc || stage >= 2) {
@@ -220,8 +227,8 @@ function SafeArt({ src, fallbackSrc = null, iconName = "music", iconSize = 24, c
     loading: "lazy",
     decoding: "async",
     onError: () => {
-      if (stage === 0 && src && fallbackSrc && fallbackSrc !== src) setStage(1);
-      else setStage(2);
+      const nextStage = stage === 0 && src && fallbackSrc && fallbackSrc !== src ? 1 : 2;
+      setErrState({ key: curKey, stage: nextStage });
     },
   });
 }
@@ -2091,9 +2098,10 @@ function LiveLyricsView({
     (payload) => {
       if (!(window.__LV_LYRICS_CACHE__ instanceof Map)) window.__LV_LYRICS_CACHE__ = new Map();
       const cache = window.__LV_LYRICS_CACHE__;
-      if (cache.size > 40) {
+      while (cache.size >= 40) {
         const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
+        if (oldest === undefined) break;
+        cache.delete(oldest);
       }
       if (activeTrack?.id) cache.set(`id:${activeTrack.id}`, payload);
       if (spotifyItem?.uri) cache.set(spotifyItem.uri, payload);
@@ -2104,7 +2112,9 @@ function LiveLyricsView({
 
   const [lyricsData, setLyricsData] = React.useState(() => readCachedLyrics()); // { synced, lines, source, has_sidecar }
   const [loading, setLoading] = React.useState(false);
-  const [posMs, setPosMs] = React.useState(0);
+  const [activeIdx, setActiveIdx] = React.useState(-1);
+  const [offsetMs, setOffsetMs] = React.useState(0);
+  const [savingOffset, setSavingOffset] = React.useState(false);
   const [refetching, setRefetching] = React.useState(false);
   const lineRefs = React.useRef([]);
   const userScrollPauseUntilRef = React.useRef(0);
@@ -2177,6 +2187,7 @@ function LiveLyricsView({
     lastActiveIdxRef.current = -1;
     didInitialScrollRef.current = false;
     lineRefs.current = [];
+    setOffsetMs(0);
     const revBumped = lyricsRevision !== prevRevisionRef.current;
     prevRevisionRef.current = lyricsRevision;
     const cached = !revBumped ? readCachedLyrics() : null;
@@ -2192,61 +2203,98 @@ function LiveLyricsView({
   const lines = lyricsData?.lines || [];
   const isSynced = Boolean(lyricsData?.synced && lines.length > 0);
 
-  // Smooth timestamp tracking ONLY while LiveLyricsView is mounted with synced lyrics
+  // Pause-aware, line-driven timestamp tracking: 0Hz while paused, ~0.3Hz React renders on line changes
   React.useEffect(() => {
-    if (!isSynced) return;
-    let rafId = 0;
+    if (!isSynced) {
+      setActiveIdx(-1);
+      return;
+    }
+    let timerId = null;
     let disposed = false;
 
-    const readPositionMs = () => {
+    const readPlayback = () => {
       if (isPreviewSource && previewAudioRef?.current) {
-        return Math.max(0, (previewAudioRef.current.currentTime || 0) * 1000);
+        const el = previewAudioRef.current;
+        return {
+          posMs: Math.max(0, (el.currentTime || 0) * 1000),
+          paused: Boolean(el.paused),
+          speed: Number(el.playbackRate) || 1,
+        };
       }
       try {
         const st = Spicetify.Platform?.PlayerAPI?.getState?.();
         if (st) {
           const base = Number(st.positionAsOfTimestamp) || 0;
-          if (st.isPaused) return base;
+          const paused = Boolean(st.isPaused);
           const speed = Number(st.speed) || 1;
+          if (paused) return { posMs: Math.max(0, base), paused: true, speed };
           const elapsed = Math.max(0, Date.now() - (Number(st.timestamp) || Date.now()));
-          return Math.max(0, base + elapsed * speed);
+          return { posMs: Math.max(0, base + elapsed * speed), paused: false, speed };
         }
       } catch {}
       try {
         if (typeof Spicetify.Player?.getProgress === "function") {
-          return Math.max(0, Number(Spicetify.Player.getProgress()) || 0);
+          const paused = typeof Spicetify.Player?.isPlaying === "function" ? !Spicetify.Player.isPlaying() : false;
+          return { posMs: Math.max(0, Number(Spicetify.Player.getProgress()) || 0), paused, speed: 1 };
         }
       } catch {}
-      return 0;
+      return { posMs: 0, paused: true, speed: 1 };
     };
 
-    const tick = () => {
+    const scheduleTick = () => {
       if (disposed) return;
-      const next = readPositionMs();
-      setPosMs((prev) => (Math.abs(prev - next) >= 50 ? next : prev));
-      rafId = requestAnimationFrame(tick);
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      const pb = readPlayback();
+      const targetMs = pb.posMs + 120;
+      const nextIdx = findActiveLyricIndex(lines, targetMs, offsetMs);
+      setActiveIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+      if (pb.paused) return;
+
+      // Sleep directly until the next lyric line boundary (capped at 250ms so seeks feel snappy)
+      let delay = 250;
+      const upcoming = lines[nextIdx + 1];
+      if (upcoming && typeof upcoming.time_ms === "number") {
+        const shiftedNextMs = Math.max(0, upcoming.time_ms + offsetMs);
+        const deltaMs = (shiftedNextMs - targetMs) / Math.max(0.25, pb.speed || 1);
+        delay = Math.min(250, Math.max(40, Math.ceil(deltaMs)));
+      }
+      timerId = setTimeout(scheduleTick, delay);
     };
 
-    setPosMs(readPositionMs());
-    rafId = requestAnimationFrame(tick);
+    scheduleTick();
+
+    const cleanups = [];
+    if (isPreviewSource && previewAudioRef?.current) {
+      const el = previewAudioRef.current;
+      for (const ev of ["play", "pause", "seeked", "ratechange"]) {
+        el.addEventListener(ev, scheduleTick);
+        cleanups.push(() => el.removeEventListener(ev, scheduleTick));
+      }
+    } else {
+      try {
+        const evs = Spicetify.Platform?.PlayerAPI?.getEvents?.();
+        if (evs?.addListener) {
+          evs.addListener("update", scheduleTick);
+          cleanups.push(() => evs.removeListener?.("update", scheduleTick));
+        }
+      } catch {}
+      try {
+        Spicetify.Player?.addEventListener?.("onplaypause", scheduleTick);
+        cleanups.push(() => Spicetify.Player?.removeEventListener?.("onplaypause", scheduleTick));
+      } catch {}
+    }
+
     return () => {
       disposed = true;
-      cancelAnimationFrame(rafId);
-    };
-  }, [trackKey, isPreviewSource, previewAudioRef, isSynced]);
-
-  // Active line index (small +120ms lookahead matches Spotify's crisp line timing)
-  let activeIdx = -1;
-  if (isSynced) {
-    const t = posMs + 120;
-    for (let i = 0; i < lines.length; i++) {
-      if (typeof lines[i].time_ms === "number" && lines[i].time_ms <= t) {
-        activeIdx = i;
-      } else if (typeof lines[i].time_ms === "number" && lines[i].time_ms > t) {
-        break;
+      if (timerId !== null) clearTimeout(timerId);
+      for (const fn of cleanups) {
+        try { fn(); } catch {}
       }
-    }
-  }
+    };
+  }, [trackKey, isPreviewSource, previewAudioRef, isSynced, lines, offsetMs]);
 
   // Snap straight to the active verse on initial open, then smoothly track subsequent lines
   React.useEffect(() => {
@@ -2266,19 +2314,44 @@ function LiveLyricsView({
   function handleSeekLine(timeMs) {
     if (typeof timeMs !== "number") return;
     userScrollPauseUntilRef.current = 0;
+    const effectiveMs = Math.max(0, timeMs + offsetMs);
+    const seekIdx = findActiveLyricIndex(lines, effectiveMs + 120, offsetMs);
     if (isPreviewSource && previewAudioRef?.current) {
-      previewAudioRef.current.currentTime = timeMs / 1000;
-      setPosMs(timeMs);
+      previewAudioRef.current.currentTime = effectiveMs / 1000;
+      setActiveIdx(seekIdx);
       return;
     }
     try {
       if (typeof Spicetify.Platform?.PlayerAPI?.seekTo === "function") {
-        Spicetify.Platform.PlayerAPI.seekTo(timeMs);
+        Spicetify.Platform.PlayerAPI.seekTo(effectiveMs);
       } else if (typeof Spicetify.Player?.seek === "function") {
-        Spicetify.Player.seek(timeMs);
+        Spicetify.Player.seek(effectiveMs);
       }
-      setPosMs(timeMs);
+      setActiveIdx(seekIdx);
     } catch {}
+  }
+
+  async function handleSaveOffset() {
+    if (!activeTrack?.id || !offsetMs || savingOffset) return;
+    setSavingOffset(true);
+    try {
+      const res = await api(`/api/tracks/${encodeURIComponent(activeTrack.id)}/lyrics/shift`, {
+        method: "POST",
+        body: JSON.stringify({
+          offset_ms: offsetMs,
+          lyrics: lyricsData?.synced_lyrics || "",
+        }),
+      });
+      const labelSec = `${offsetMs > 0 ? "+" : ""}${(offsetMs / 1000).toFixed(1)}s`;
+      setLyricsData(res);
+      writeCachedLyrics(res);
+      setOffsetMs(0);
+      notify(`Saved ${labelSec} lyric timing shift to .lrc`);
+    } catch (err) {
+      notify(err.message || "Could not save lyric timing offset", true);
+    } finally {
+      setSavingOffset(false);
+    }
   }
 
   // Pause auto-scroll briefly when user scrolls manually
@@ -2323,7 +2396,8 @@ function LiveLyricsView({
     );
   }
 
-  const showIntroDots = isSynced && activeIdx === -1 && typeof lines[0]?.time_ms === "number" && lines[0].time_ms > 1200;
+  const showIntroDots =
+    isSynced && activeIdx === -1 && typeof lines[0]?.time_ms === "number" && Math.max(0, lines[0].time_ms + offsetMs) > 1200;
 
   return h(
     "div",
@@ -2338,6 +2412,58 @@ function LiveLyricsView({
     h(
       "div",
       { className: "lv-lyrics-actions" },
+      isSynced &&
+        lines.length > 0 &&
+        h(
+          "div",
+          { className: "lv-lyrics-offset-bar", title: "Nudge synced lyric timing (early/late leaks & edits)" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-offset-btn",
+              title: "Shift timestamps -0.5s (earlier)",
+              disabled: savingOffset,
+              onClick: () => setOffsetMs((prev) => prev - 500),
+            },
+            "-0.5s"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `lv-offset-val ${offsetMs !== 0 ? "dirty" : ""}`,
+              title: offsetMs !== 0 ? "Click to reset timing offset" : "Timing offset",
+              disabled: offsetMs === 0 || savingOffset,
+              onClick: () => setOffsetMs(0),
+            },
+            `${offsetMs > 0 ? "+" : ""}${(offsetMs / 1000).toFixed(1)}s`
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lv-offset-btn",
+              title: "Shift timestamps +0.5s (later)",
+              disabled: savingOffset,
+              onClick: () => setOffsetMs((prev) => prev + 500),
+            },
+            "+0.5s"
+          ),
+          offsetMs !== 0 &&
+            activeTrack &&
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lv-offset-save",
+                title: "Persist shifted timestamps to .lrc sidecar",
+                disabled: savingOffset,
+                onClick: handleSaveOffset,
+              },
+              savingOffset ? "…" : "Save"
+            )
+        ),
       h(
         "button",
         {
@@ -2462,5 +2588,313 @@ function LiveLyricsView({
           )
         )
     )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Lyrics Binary Search + Windowed Track-List & Card-Grid Virtualization
+// ---------------------------------------------------------------------------
+function findActiveLyricIndex(lines, targetMs, offsetMs = 0) {
+  if (!Array.isArray(lines) || !lines.length) return -1;
+  const shift = Number(offsetMs) || 0;
+  let lo = 0;
+  let hi = lines.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const tm = lines[mid]?.time_ms;
+    if (typeof tm === "number") {
+      const effTm = Math.max(0, tm + shift);
+      if (effTm <= targetMs) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    } else {
+      // Un-timed fallback line inside a mixed array: step linearly left/right
+      let found = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const lm = lines[i]?.time_ms;
+        if (typeof lm === "number") {
+          const effLm = Math.max(0, lm + shift);
+          if (effLm <= targetMs) found = i;
+          else break;
+        }
+      }
+      return found;
+    }
+  }
+  return ans;
+}
+
+function computeVirtualWindow(totalCount, scrollTop, viewportHeight, itemHeight, overscan = 10) {
+  const count = Math.max(0, Number(totalCount) || 0);
+  const rowH = Math.max(1, Number(itemHeight) || 54);
+  const vpH = Math.max(rowH, Number(viewportHeight) || 720);
+  if (count === 0) return { start: 0, end: 0, padTop: 0, padBottom: 0 };
+  const maxScrollTop = Math.max(0, count * rowH - vpH);
+  const top = Math.min(Math.max(0, Number(scrollTop) || 0), maxScrollTop);
+  const firstVisible = Math.floor(top / rowH);
+  const visibleCount = Math.ceil(vpH / rowH);
+  const start = Math.max(0, firstVisible - overscan);
+  const end = Math.min(count, firstVisible + visibleCount + overscan);
+  return {
+    start,
+    end,
+    padTop: start * rowH,
+    padBottom: Math.max(0, (count - end) * rowH),
+  };
+}
+
+function findScrollContainer(el) {
+  let cur = el?.parentElement || null;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    try {
+      const style = window.getComputedStyle(cur);
+      const oy = style?.overflowY || style?.overflow || "";
+      if (oy === "auto" || oy === "scroll" || oy === "overlay") {
+        return cur;
+      }
+    } catch {}
+    cur = cur.parentElement;
+  }
+  return window;
+}
+
+function useVirtualWindow({ containerRef, totalCount, itemHeight, enabled, overscan = 10 }) {
+  const React = getReact();
+  const [win, setWin] = React.useState(() =>
+    enabled
+      ? computeVirtualWindow(totalCount, 0, typeof window !== "undefined" ? window.innerHeight || 800 : 800, itemHeight, overscan)
+      : { start: 0, end: totalCount, padTop: 0, padBottom: 0 }
+  );
+
+  React.useEffect(() => {
+    if (!enabled) {
+      setWin({ start: 0, end: totalCount, padTop: 0, padBottom: 0 });
+      return;
+    }
+    const container = containerRef.current;
+    if (!container) return;
+    const scroller = findScrollContainer(container);
+    let rafId = 0;
+
+    const measure = () => {
+      rafId = 0;
+      const node = containerRef.current;
+      if (!node) return;
+      const rect = node.getBoundingClientRect();
+      let vpH = window.innerHeight || 800;
+      let relativeScrollTop = -rect.top;
+      if (scroller !== window && typeof scroller.getBoundingClientRect === "function") {
+        const sRect = scroller.getBoundingClientRect();
+        vpH = scroller.clientHeight || sRect.height || vpH;
+        relativeScrollTop = sRect.top - rect.top;
+      }
+      const next = computeVirtualWindow(totalCount, relativeScrollTop, vpH, itemHeight, overscan);
+      setWin((prev) =>
+        prev.start === next.start && prev.end === next.end && prev.padTop === next.padTop && prev.padBottom === next.padBottom
+          ? prev
+          : next
+      );
+    };
+
+    const schedule = () => {
+      if (!rafId) rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    scroller.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    let ro = null;
+    if (typeof ResizeObserver === "function" && scroller !== window) {
+      try {
+        ro = new ResizeObserver(schedule);
+        ro.observe(scroller);
+      } catch {}
+    }
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      scroller.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      try { ro?.disconnect(); } catch {}
+    };
+  }, [enabled, totalCount, itemHeight, overscan]);
+
+  return enabled ? win : { start: 0, end: totalCount, padTop: 0, padBottom: 0 };
+}
+
+function VirtualizedTrackBody({ tracksList, enabled, defaultRowHeight = 54, overscan = 10, renderRow }) {
+  const React = getReact();
+  const h = React.createElement;
+  const containerRef = React.useRef(null);
+  const [rowHeight, setRowHeight] = React.useState(defaultRowHeight);
+  const win = useVirtualWindow({
+    containerRef,
+    totalCount: tracksList.length,
+    itemHeight: rowHeight,
+    enabled,
+    overscan,
+  });
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    const node = containerRef.current;
+    if (!node) return;
+    const firstRow = node.querySelector(".lv-track-row");
+    if (firstRow) {
+      const hPx = Math.round(firstRow.getBoundingClientRect().height);
+      if (hPx >= 36 && hPx <= 120 && Math.abs(hPx - rowHeight) >= 2) {
+        setRowHeight(hPx);
+      }
+    }
+  }, [enabled, tracksList.length, win.start]);
+
+  if (!enabled) {
+    return h("div", { ref: containerRef, className: "lv-virtual-body" }, tracksList.map((t, idx) => renderRow(t, idx)));
+  }
+
+  const visible = [];
+  for (let i = win.start; i < win.end && i < tracksList.length; i++) {
+    visible.push(renderRow(tracksList[i], i));
+  }
+  return h(
+    "div",
+    { ref: containerRef, className: "lv-virtual-body" },
+    win.padTop > 0 && h("div", { key: "__pad_top__", style: { height: win.padTop }, "aria-hidden": "true" }),
+    visible,
+    win.padBottom > 0 && h("div", { key: "__pad_bot__", style: { height: win.padBottom }, "aria-hidden": "true" })
+  );
+}
+
+let _MemoAlbumCard = null;
+function getAlbumCardComponent() {
+  if (_MemoAlbumCard) return _MemoAlbumCard;
+  const React = getReact();
+  const h = React.createElement;
+  _MemoAlbumCard = React.memo(function AlbumCard({ alb, subText, metaText, showLosslessDot, actionsRef }) {
+    return h(
+      "div",
+      {
+        className: "lv-media-card",
+        onClick: () => actionsRef.current?.openAlbum?.(alb.id),
+      },
+      h(CoverArt, {
+        artworkUrl: alb.artwork_url,
+        onPlay: () => actionsRef.current?.playAlbum?.(alb),
+      }),
+      h("div", { className: "lv-card-title" }, alb.name),
+      h("div", { className: "lv-card-sub" }, subText),
+      metaText &&
+        h(
+          "div",
+          { className: "lv-card-meta" },
+          showLosslessDot && h("span", { className: "lv-fmt-dot lossless", title: "Contains non-Spotify tracks" }),
+          metaText
+        )
+    );
+  });
+  return _MemoAlbumCard;
+}
+
+let _MemoArtistCard = null;
+function getArtistCardComponent() {
+  if (_MemoArtistCard) return _MemoArtistCard;
+  const React = getReact();
+  const h = React.createElement;
+  _MemoArtistCard = React.memo(function ArtistCard({ art, subText, actionsRef }) {
+    return h(
+      "div",
+      {
+        className: "lv-media-card",
+        style: { textAlign: "center" },
+        onClick: () => actionsRef.current?.openArtist?.(art.id),
+      },
+      h(CoverArt, {
+        artworkUrl: art.portrait_url || art.artwork_url,
+        fallbackArtworkUrl: art.artwork_url,
+        round: true,
+        onPlay: () => actionsRef.current?.playArtist?.(art),
+      }),
+      h("div", { className: "lv-card-title" }, art.name),
+      h("div", { className: "lv-card-sub" }, subText)
+    );
+  });
+  return _MemoArtistCard;
+}
+
+function VirtualizedCardGrid({
+  items,
+  enabled,
+  minCardWidth = 176,
+  colGap = 16,
+  rowGap = 22,
+  overscanRows = 3,
+  renderCard,
+}) {
+  const React = getReact();
+  const h = React.createElement;
+  const containerRef = React.useRef(null);
+  const [gridDims, setGridDims] = React.useState({ cols: 5, rowHeight: 266 });
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    const node = containerRef.current;
+    if (!node) return;
+    const updateDims = () => {
+      const w = node.clientWidth || 960;
+      const cols = Math.max(1, Math.floor((w + colGap) / (minCardWidth + colGap)));
+      const cardW = (w - (cols - 1) * colGap) / cols;
+      const estRowH = Math.round(cardW + 68 + rowGap);
+      setGridDims((prev) => (prev.cols === cols && Math.abs(prev.rowHeight - estRowH) < 4 ? prev : { cols, rowHeight: estRowH }));
+    };
+    updateDims();
+    let ro = null;
+    if (typeof ResizeObserver === "function") {
+      try {
+        ro = new ResizeObserver(updateDims);
+        ro.observe(node);
+      } catch {}
+    }
+    window.addEventListener("resize", updateDims, { passive: true });
+    return () => {
+      window.removeEventListener("resize", updateDims);
+      try { ro?.disconnect(); } catch {}
+    };
+  }, [enabled, minCardWidth, colGap, rowGap]);
+
+  const totalRows = Math.ceil(items.length / Math.max(1, gridDims.cols));
+  const win = useVirtualWindow({
+    containerRef,
+    totalCount: totalRows,
+    itemHeight: gridDims.rowHeight,
+    enabled,
+    overscan: overscanRows,
+  });
+
+  if (!enabled) {
+    return h("div", { ref: containerRef, className: "lv-card-grid" }, items.map(renderCard));
+  }
+
+  const startIdx = win.start * gridDims.cols;
+  const endIdx = Math.min(items.length, win.end * gridDims.cols);
+  const slice = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    slice.push(renderCard(items[i]));
+  }
+  return h(
+    "div",
+    { ref: containerRef, className: "lv-virtual-grid-wrap" },
+    win.padTop > 0 && h("div", { key: "__gpad_top__", style: { height: win.padTop }, "aria-hidden": "true" }),
+    h(
+      "div",
+      {
+        className: "lv-card-grid",
+        style: { gridTemplateColumns: `repeat(${gridDims.cols}, minmax(0, 1fr))` },
+      },
+      slice
+    ),
+    win.padBottom > 0 && h("div", { key: "__gpad_bot__", style: { height: win.padBottom }, "aria-hidden": "true" })
   );
 }

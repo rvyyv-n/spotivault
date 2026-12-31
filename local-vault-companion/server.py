@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import gzip
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,31 +23,36 @@ from urllib.parse import parse_qs, unquote, urlparse
 # Ensure sibling modules import cleanly regardless of CWD
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import CONFIG_DIR, get_spotify_sync_status, load_config, save_config
+from config import APP_VERSION, CONFIG_DIR, get_spotify_sync_status, load_config, save_config
+from update_check import check_for_updates
 from library_index import LibraryIndex
 from lyrics import (
+    LyricsPrefetchManager,
     enrich_lyrics_payload,
     fetch_lyrics_multi_source,
     get_or_fetch_track_lyrics,
     read_sidecar_lyrics,
     save_sidecar_lyrics,
+    shift_lrc_timestamps,
 )
 from media_engine import (
     ConversionManager,
     DownloadManager,
+    cleanup_stale_preview_cache,
     cleanup_stale_staging,
     delete_staging_batch,
     detect_tool_versions,
     get_artist_portrait_path,
     get_preview_audio_path,
     get_staged_artwork,
+    initial_tool_versions_hint,
     inspect_audio_technical,
     probe_url,
     save_artist_portrait,
     search_music_sources,
     stage_uploaded_audio,
 )
-from qr_transfer import TransferManager
+from qr_transfer import TransferManager, cleanup_stale_transfer_dirs
 from metadata_ai import (
     analyze_tracks,
     prune_metadata_cache,
@@ -191,11 +198,51 @@ CONVERSIONS = ConversionManager(
     get_track_fn=INDEX.get_track,
     max_workers=1,
 )
+LYRICS_JOBS = LyricsPrefetchManager(
+    get_track_fn=INDEX.get_track,
+    max_workers=1,
+)
 TRANSFERS = TransferManager(default_ttl_seconds=300)
-TOOL_VERSIONS = detect_tool_versions()
+TOOL_VERSIONS = initial_tool_versions_hint()
 PLAYBACK_LOGS: list[dict[str, Any]] = []
 _LOG_LOCK = threading.Lock()
 _PICKER_LOCK = threading.Lock()
+
+
+def cleanup_startup_orphans(
+    *,
+    staging_max_age_seconds: int = 3600,
+    preview_max_age_seconds: int = 3600,
+    qr_max_age_seconds: int = 0,
+) -> dict[str, int]:
+    """Sweep stale leftover temp files in staging/, preview-cache/, and %TEMP%/spotivault-qr-* on startup."""
+    staging_res = cleanup_stale_staging(max_age_seconds=staging_max_age_seconds, include_preview_cache=False)
+    preview_res = cleanup_stale_preview_cache(max_age_seconds=preview_max_age_seconds)
+    qr_removed = cleanup_stale_transfer_dirs(max_age_seconds=qr_max_age_seconds)
+    return {
+        "removed_batches": staging_res.get("removed_batches", 0),
+        "removed_preview_files": preview_res.get("removed_files", 0),
+        "removed_qr_dirs": qr_removed,
+        "reclaimed_bytes": staging_res.get("reclaimed_bytes", 0) + preview_res.get("reclaimed_bytes", 0),
+    }
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    """RFC 9110 If-None-Match comparison supporting quoted, weak (W/), comma-separated, and '*' values."""
+    if not header_value or not etag:
+        return False
+    target = etag[2:].strip() if etag.startswith("W/") else etag.strip()
+    for part in header_value.split(","):
+        cand = part.strip()
+        if not cand:
+            continue
+        if cand == "*":
+            return True
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target:
+            return True
+    return False
 
 
 def rotate_log_files(max_bytes: int = 131_072, keep_bytes: int = 32_768) -> dict[str, int]:
@@ -242,8 +289,9 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-Requested-With, X-Filename, X-Batch-Id, X-Relative-Path",
+            "Content-Type, Authorization, X-Requested-With, X-Filename, X-Batch-Id, X-Relative-Path, If-None-Match",
         )
+        self.send_header("Access-Control-Expose-Headers", "ETag")
         # Crucial for Chromium/Spotify CEF Private Network Access
         self.send_header("Access-Control-Allow-Private-Network", "true")
 
@@ -287,7 +335,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         "service": "spicetify-local-vault",
-                        "version": "1.0.0",
+                        "version": APP_VERSION,
                         "platform": sys.platform,
                         "tools": TOOL_VERSIONS,
                         "download_dir": cfg["download_dir"],
@@ -296,6 +344,11 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                         "system_theme": detect_os_theme(),
                     }
                 )
+                return
+
+            if path == "/api/update-check":
+                force_check = query.get("force", ["0"])[0] == "1"
+                self._send_json(check_for_updates(force=force_check))
                 return
 
             if path == "/api/config":
@@ -311,6 +364,10 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "jobs": CONVERSIONS.list_jobs()})
                 return
 
+            if path == "/api/lyrics/jobs":
+                self._send_json({"ok": True, "jobs": LYRICS_JOBS.list_jobs()})
+                return
+
             if path == "/api/lyrics/lookup":
                 title = (query.get("title", [""])[0] or "").strip()
                 artist = (query.get("artist", [""])[0] or "").strip()
@@ -323,28 +380,15 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 force_refetch = query.get("force", ["0"])[0] == "1"
                 save_fetched = query.get("save", ["0"])[0] == "1"
 
-                # Fast-match against indexed local library so background pre-warm reads/writes local .lrc sidecars
+                # Fast O(log N) indexed SQLite match so track changes never trigger a full library snapshot rebuild
                 track_obj: dict[str, Any] = {"title": title, "artist": artist, "album": album, "duration": duration}
                 matched_id: str | None = None
                 if title:
                     try:
-                        cfg = load_config()
-                        snap = INDEX.get_library_snapshot(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
-                        t_low = title.strip().lower()
-                        a_low = artist.strip().lower()
-                        for tr in snap.get("tracks") or []:
-                            tr_t = str(tr.get("title") or "").strip().lower()
-                            if tr_t != t_low:
-                                continue
-                            tr_a = str(tr.get("artist") or "").strip().lower()
-                            if a_low and tr_a and a_low not in tr_a and tr_a not in a_low:
-                                continue
-                            tr_d = float(tr.get("duration") or 0)
-                            if duration > 0 and tr_d > 0 and abs(tr_d - duration) > 8.0:
-                                continue
-                            track_obj = tr
-                            matched_id = str(tr.get("id") or "")
-                            break
+                        matched = INDEX.find_track_for_lyrics(title, artist=artist, duration=duration)
+                        if matched:
+                            track_obj = matched
+                            matched_id = str(matched.get("id") or "")
                     except Exception:
                         pass
 
@@ -476,7 +520,6 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                         )
                         if saved and saved.exists():
                             pfile = saved
-                            INDEX._invalidate_cache()
                             break
                 if not pfile.exists() or pfile.stat().st_size == 0:
                     self.send_response(HTTPStatus.NOT_FOUND)
@@ -511,10 +554,47 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
 
             if path == "/api/library":
                 cfg = load_config()
+                w_dirs = cfg["watched_dirs"]
+                aliases = cfg.get("artist_aliases") or {}
+                dedupe_pairs = bool(cfg.get("deduplicate_lossless_pairs", True))
+                fold_singles = bool(cfg.get("fold_single_track_albums", False))
                 if query.get("scan", ["0"])[0] == "1":
-                    INDEX.scan_directories(cfg["watched_dirs"], force=False)
-                snap = INDEX.get_library_snapshot(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
-                self._send_json({"ok": True, "library_version": INDEX._version, **snap})
+                    INDEX.scan_directories(w_dirs, force=False)
+                etag = INDEX.compute_library_etag(
+                    w_dirs,
+                    aliases=aliases,
+                    deduplicate_pairs=dedupe_pairs,
+                    fold_single_track_albums=fold_singles,
+                )
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self._cors_headers()
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                etag, gz_bytes = INDEX.get_library_snapshot_encoded(
+                    w_dirs,
+                    aliases=aliases,
+                    deduplicate_pairs=dedupe_pairs,
+                    fold_single_track_albums=fold_singles,
+                )
+                accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+                send_gzip = "gzip" in accept_enc
+                body = gz_bytes if send_gzip else gzip.decompress(gz_bytes)
+                self.send_response(HTTPStatus.OK)
+                self._cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                if send_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if path.startswith("/api/import/artwork/"):
@@ -552,7 +632,7 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                art_path = INDEX.get_artwork_file(track_id)
+                art_path = INDEX.get_artwork_file(track_id, track=track)
                 if not art_path or not art_path.exists():
                     self.send_response(HTTPStatus.NOT_FOUND)
                     self._cors_headers()
@@ -780,8 +860,13 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                         kwargs={"watched_dirs": cfg["watched_dirs"], "aliases": cfg.get("artist_aliases"), "compact_oversized": False},
                         daemon=True,
                     ).start()
-                snap = INDEX.get_library_snapshot(cfg["watched_dirs"], aliases=cfg.get("artist_aliases"))
-                self._send_json({"ok": True, "scan": summary, **snap})
+                snap = INDEX.get_library_snapshot(
+                    cfg["watched_dirs"],
+                    aliases=cfg.get("artist_aliases"),
+                    deduplicate_pairs=bool(cfg.get("deduplicate_lossless_pairs", True)),
+                    fold_single_track_albums=bool(cfg.get("fold_single_track_albums", False)),
+                )
+                self._send_json({"ok": True, "library_version": INDEX._version, "scan": summary, **snap})
                 return
 
             if path == "/api/maintenance/cleanup":
@@ -1021,6 +1106,42 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
+            if path == "/api/lyrics/prefetch":
+                track_ids = body.get("track_ids")
+                if not isinstance(track_ids, list) or not track_ids:
+                    track_ids = INDEX.list_track_ids()
+                if not track_ids:
+                    raise ValueError("No tracks available to fetch lyrics for")
+                label = str(body.get("label") or "").strip()
+                force = bool(body.get("force", False))
+                job = LYRICS_JOBS.enqueue(track_ids, label=label, force=force)
+                self._send_json({"ok": True, "job": job.to_dict()})
+                return
+
+            if path.startswith("/api/lyrics/jobs/") and path.endswith("/cancel"):
+                job_id = unquote(path[len("/api/lyrics/jobs/") : -len("/cancel")])
+                ok = LYRICS_JOBS.cancel(job_id)
+                self._send_json({"ok": ok})
+                return
+
+            if path.startswith("/api/tracks/") and path.endswith("/lyrics/shift"):
+                track_id = unquote(path[len("/api/tracks/") : -len("/lyrics/shift")])
+                track = INDEX.get_track(track_id)
+                if not track:
+                    self._send_error_json("Track not found", HTTPStatus.NOT_FOUND)
+                    return
+                offset_ms = int(round(float(body.get("offset_ms") or 0)))
+                raw_lyrics = str(body.get("lyrics") or "")
+                if not raw_lyrics.strip():
+                    sidecar = read_sidecar_lyrics(track["path"])
+                    raw_lyrics = str(sidecar.get("synced_lyrics") or "")
+                if not raw_lyrics.strip():
+                    raise ValueError("No synced lyrics available to shift")
+                shifted = shift_lrc_timestamps(raw_lyrics, offset_ms)
+                saved = save_sidecar_lyrics(track["path"], shifted)
+                self._send_json({"ok": True, "offset_ms": offset_ms, **enrich_lyrics_payload(saved)})
+                return
+
             if path.startswith("/api/tracks/") and path.endswith("/lyrics/fetch"):
                 track_id = unquote(path[len("/api/tracks/") : -len("/lyrics/fetch")])
                 track = INDEX.get_track(track_id)
@@ -1152,6 +1273,12 @@ class LocalVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok})
                 return
 
+            if path.startswith("/api/lyrics/jobs/"):
+                job_id = unquote(path[len("/api/lyrics/jobs/"):])
+                ok = LYRICS_JOBS.remove(job_id)
+                self._send_json({"ok": ok})
+                return
+
             if path.startswith("/api/downloads/"):
                 job_id = unquote(path[len("/api/downloads/"):])
                 ok = DOWNLOADS.remove(job_id)
@@ -1195,11 +1322,24 @@ def main(argv: list[str] | None = None) -> None:
     host = os.environ.get("LOCAL_VAULT_HOST", cfg.get("host", "127.0.0.1"))
     port = int(os.environ.get("LOCAL_VAULT_PORT", cfg.get("port", 48721)))
 
+    # Probe tool versions concurrently off the startup critical path so port 48721 binds in <200ms
+    def _probe_tools_bg() -> None:
+        global TOOL_VERSIONS
+        try:
+            TOOL_VERSIONS = detect_tool_versions()
+            safe_log(f"[LocalVault] Tools: {TOOL_VERSIONS}", lock=_LOG_LOCK)
+        except Exception as exc:
+            safe_log(f"[LocalVault] Tool version probe error: {exc}", lock=_LOG_LOCK)
+
     # Initial background scan + lightweight storage housekeeping so server starts instantaneously
     def _initial_scan() -> None:
         try:
             log_res = rotate_log_files()
-            staging_res = cleanup_stale_staging(max_age_seconds=3600)
+            orphan_res = cleanup_startup_orphans(
+                staging_max_age_seconds=3600,
+                preview_max_age_seconds=3600,
+                qr_max_age_seconds=0,
+            )
             stats = INDEX.scan_directories(cfg["watched_dirs"], force=False)
             safe_log(f"[LocalVault] Initial scan complete: {stats}", lock=_LOG_LOCK)
             art_sync = INDEX.sync_all_albums_artwork(only_missing=True)
@@ -1219,17 +1359,27 @@ def main(argv: list[str] | None = None) -> None:
             )
             gc.collect()
             reclaimed = (
-                staging_res.get("reclaimed_bytes", 0)
+                orphan_res.get("reclaimed_bytes", 0)
                 + art_prune.get("reclaimed_bytes", 0)
                 + meta_prune.get("reclaimed_bytes", 0)
                 + log_res.get("reclaimed_bytes", 0)
                 + db_opt.get("reclaimed_bytes", 0)
             )
-            if reclaimed > 0 or art_prune.get("removed_files") or db_opt.get("vacuumed") or warmed:
+            if (
+                reclaimed > 0
+                or orphan_res.get("removed_qr_dirs")
+                or orphan_res.get("removed_preview_files")
+                or art_prune.get("removed_files")
+                or db_opt.get("vacuumed")
+                or warmed
+            ):
                 safe_log(
                     f"[LocalVault] Maintenance: reclaimed {reclaimed // 1024} KB "
                     f"(art -{art_prune.get('removed_files', 0)}/compacted {art_prune.get('compacted_files', 0)}, "
-                    f"staging -{staging_res.get('removed_batches', 0)}, db_vacuum={db_opt.get('vacuumed')}, warmed={warmed})",
+                    f"staging -{orphan_res.get('removed_batches', 0)}, "
+                    f"preview -{orphan_res.get('removed_preview_files', 0)}, "
+                    f"qr -{orphan_res.get('removed_qr_dirs', 0)}, "
+                    f"db_vacuum={db_opt.get('vacuumed')}, warmed={warmed})",
                     lock=_LOG_LOCK,
                 )
         except Exception as exc:
@@ -1238,7 +1388,9 @@ def main(argv: list[str] | None = None) -> None:
     watcher_stop = threading.Event()
 
     def _folder_watcher() -> None:
-        last_fp: tuple[tuple[str, int, int], ...] | None = None
+        last_digest: tuple[int, int, int] | None = None
+        last_active_ts = time.monotonic()
+        last_seen_version = INDEX._version
         # Wait briefly so initial startup scan finishes before watching deltas
         if watcher_stop.wait(4.0):
             return
@@ -1246,33 +1398,41 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 cur_cfg = load_config()
                 w_dirs = cur_cfg.get("watched_dirs") or []
-                fp = INDEX.compute_watched_fingerprint(w_dirs)
-                if last_fp is None:
-                    last_fp = fp
-                elif fp != last_fp:
+                cur_ver = INDEX._version
+                if cur_ver != last_seen_version:
+                    last_seen_version = cur_ver
+                    last_active_ts = time.monotonic()
+                digest = INDEX.compute_watched_digest(w_dirs)
+                if last_digest is None:
+                    last_digest = digest
+                elif digest != last_digest:
+                    last_active_ts = time.monotonic()
                     # Debounce ~0.8s so multi-file Finder/Explorer copies finish writing
                     if watcher_stop.wait(0.8):
                         break
                     cur_cfg = load_config()
                     w_dirs = cur_cfg.get("watched_dirs") or []
-                    fp2 = INDEX.compute_watched_fingerprint(w_dirs)
-                    last_fp = fp2
+                    last_digest = INDEX.compute_watched_digest(w_dirs)
                     stats = INDEX.scan_directories(w_dirs, force=False)
+                    last_seen_version = INDEX._version
                     if stats.get("added") or stats.get("updated") or stats.get("removed"):
                         safe_log(f"[LocalVault] Auto-scan detected changes: {stats}", lock=_LOG_LOCK)
                         if stats.get("added") or stats.get("updated"):
                             INDEX.sync_all_albums_artwork(only_missing=True)
             except Exception as exc:
                 safe_log(f"[LocalVault] Folder watcher error: {exc}", lock=_LOG_LOCK)
-            watcher_stop.wait(3.0)
+            # Adaptive interval: 3s while active, backing off to 8s after 60s of idle
+            idle_sec = time.monotonic() - last_active_ts
+            wait_sec = 3.0 if idle_sec < 60.0 else 8.0
+            watcher_stop.wait(wait_sec)
 
+    threading.Thread(target=_probe_tools_bg, daemon=True).start()
     threading.Thread(target=_initial_scan, daemon=True).start()
     threading.Thread(target=_folder_watcher, daemon=True).start()
 
     server = QuietThreadingHTTPServer((host, port), LocalVaultHandler)
     safe_log(f"[LocalVault] Companion listening on http://{host}:{port}", lock=_LOG_LOCK)
     safe_log(f"[LocalVault] Download dir: {cfg['download_dir']}", lock=_LOG_LOCK)
-    safe_log(f"[LocalVault] Tools: {TOOL_VERSIONS}", lock=_LOG_LOCK)
 
     def _shutdown(_sig: int, _frame: Any) -> None:
         # Never write to stdout inside a signal handler (avoids _enter_buffered_busy fatal error)

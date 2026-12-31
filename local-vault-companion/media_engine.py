@@ -49,6 +49,10 @@ MAX_PREVIEW_CACHE_FILES = 2
 CEF_NATIVE_PREVIEW_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".flac"}
 _PREVIEW_LOCK_GUARD = threading.Lock()
 _PREVIEW_KEY_LOCKS: dict[str, threading.Lock] = {}
+_MAX_PREVIEW_KEY_LOCKS = 64
+_STAGING_CLEANUP_LOCK = threading.Lock()
+_LAST_STAGING_CLEANUP_TS = 0.0
+_STAGING_CLEANUP_MIN_INTERVAL = 60.0
 _SAFE_STAGE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,48}$")
 MAX_IMPORT_FILE_BYTES = 500 * 1024 * 1024  # 500 MB per dropped audio file
 ART_THUMB_MAX_PX = 400
@@ -142,23 +146,178 @@ def format_bytes(num_bytes: int | float | None) -> str:
     return f"{num_bytes:.1f} TB"
 
 
+def initial_tool_versions_hint() -> dict[str, str]:
+    """Fast non-blocking startup placeholder based on binary resolution (avoids 5-7s PyInstaller unpack)."""
+    return {
+        "yt_dlp": "checking" if YT_DLP_PATH else "missing",
+        "ffmpeg": "checking" if FFMPEG_PATH else "missing",
+        "ffprobe": "checking" if FFPROBE_PATH else "missing",
+    }
+
+
 def detect_tool_versions() -> dict[str, str]:
-    versions: dict[str, str] = {}
-    for name, cmd in [
+    probes = [
         ("yt_dlp", [YT_DLP_BIN, "--version"]),
         ("ffmpeg", [FFMPEG_BIN, "-version"]),
         ("ffprobe", [FFPROBE_BIN, "-version"]),
-    ]:
+    ]
+
+    def _probe_one(item: tuple[str, list[str]]) -> tuple[str, str]:
+        name, cmd = item
         try:
             proc = run_cmd(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
             out = proc.stdout or ""
             if proc.returncode == 0 and out.strip():
-                versions[name] = out.splitlines()[0].strip()
-            else:
-                versions[name] = "missing"
+                return name, out.splitlines()[0].strip()
+            return name, "missing"
         except Exception:
-            versions[name] = "missing"
+            return name, "missing"
+
+    versions: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for name, ver in pool.map(_probe_one, probes):
+            versions[name] = ver
     return versions
+
+
+_CHAPTER_NUM_PREFIX_RE = re.compile(r"^\s*\d{1,3}\s*[.\-)\]:]\s+(?=\S)")
+
+
+def parse_video_chapters(
+    raw_chapters: list[dict[str, Any]] | None,
+    total_duration: float = 0.0,
+    *,
+    clean_titles: bool = True,
+) -> list[dict[str, Any]]:
+    """Parse yt-dlp video chapter metadata into normalized, sequential album track chapters."""
+    if not isinstance(raw_chapters, list) or len(raw_chapters) < 2:
+        return []
+    total_dur = max(0.0, float(total_duration or 0.0))
+    normalized_raw: list[tuple[float, float | None, str]] = []
+    for item in raw_chapters:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start_t = max(0.0, float(item.get("start_time")))
+        except (TypeError, ValueError):
+            continue
+        end_val = item.get("end_time")
+        end_t: float | None = None
+        if end_val is not None:
+            try:
+                end_t = float(end_val)
+            except (TypeError, ValueError):
+                end_t = None
+        raw_title = str(item.get("title") or "").strip()
+        normalized_raw.append((start_t, end_t, raw_title))
+
+    if len(normalized_raw) < 2:
+        return []
+    normalized_raw.sort(key=lambda x: x[0])
+
+    chapters: list[dict[str, Any]] = []
+    for idx, (start_t, end_t, raw_title) in enumerate(normalized_raw):
+        if end_t is None or end_t <= start_t:
+            if idx + 1 < len(normalized_raw):
+                end_t = normalized_raw[idx + 1][0]
+            elif total_dur > start_t:
+                end_t = total_dur
+            else:
+                continue
+        if total_dur > 0 and end_t > total_dur:
+            end_t = total_dur
+        dur = round(end_t - start_t, 2)
+        if dur < 1.0:
+            continue
+        title = _CHAPTER_NUM_PREFIX_RE.sub("", raw_title).strip() or raw_title or f"Track {len(chapters) + 1}"
+        if clean_titles:
+            title = clean_track_title(title)
+        track_num = len(chapters) + 1
+        chapters.append(
+            {
+                "index": track_num,
+                "track_number": track_num,
+                "title": title,
+                "start_time": round(start_t, 3),
+                "end_time": round(end_t, 3),
+                "duration": dur,
+            }
+        )
+    return chapters if len(chapters) >= 2 else []
+
+
+def build_chapter_split_command(
+    source_path: str | Path,
+    dest_path: str | Path,
+    start_time: float,
+    end_time: float,
+    *,
+    tags: dict[str, Any] | None = None,
+    artwork_path: str | Path | None = None,
+    ffmpeg_bin: str | None = None,
+) -> list[str]:
+    """Build a deterministic, sample-accurate ffmpeg command to slice and tag one chapter track."""
+    start = max(0.0, float(start_time))
+    end = float(end_time)
+    if end <= start:
+        raise ValueError(f"Invalid chapter range: start_time={start} must be < end_time={end}")
+
+    src = Path(source_path)
+    dst = Path(dest_path)
+    ext = dst.suffix.lower()
+    bin_path = ffmpeg_bin or FFMPEG_BIN
+    can_embed_art = ext in {".mp3", ".m4a", ".mp4", ".flac"}
+    use_art = bool(artwork_path and can_embed_art and Path(artwork_path).exists())
+
+    cmd: list[str] = [
+        bin_path,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+    ]
+    if use_art:
+        cmd.extend(["-i", str(artwork_path)])
+
+    cmd.extend(["-ss", f"{start:.3f}", "-to", f"{end:.3f}"])
+    if use_art:
+        cmd.extend(["-map", "0:a:0", "-map", "1:v:0", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"])
+    else:
+        cmd.extend(["-map", "0:a:0", "-vn"])
+
+    if ext in {".m4a", ".mp4"}:
+        cmd.extend(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+    elif ext == ".mp3":
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"])
+    elif ext == ".flac":
+        cmd.extend(["-c:a", "flac"])
+    elif ext == ".wav":
+        cmd.extend(["-c:a", "pcm_s16le"])
+    else:
+        cmd.extend(["-c:a", "copy"])
+
+    # Avoid carrying over source chapter markers into individual track files
+    cmd.extend(["-map_chapters", "-1"])
+
+    tag_map = tags or {}
+    meta_pairs = [
+        ("title", tag_map.get("title")),
+        ("artist", tag_map.get("artist")),
+        ("album", tag_map.get("album")),
+        ("album_artist", tag_map.get("album_artist")),
+        ("date", tag_map.get("year")),
+        ("genre", tag_map.get("genre")),
+        ("track", tag_map.get("track") or (str(tag_map["track_number"]) if tag_map.get("track_number") else "")),
+        ("comment", tag_map.get("comment")),
+    ]
+    for key, val in meta_pairs:
+        sval = str(val or "").strip()
+        if sval:
+            cmd.extend(["-metadata", f"{key}={sval}"])
+
+    cmd.append(str(dst))
+    return cmd
 
 
 def _select_best_audio_stream(formats: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -471,7 +630,7 @@ def _search_catalog_itunes(query: str, limit: int = 6) -> list[dict[str, Any]]:
         )
         req = urllib.request.Request(url, headers={"User-Agent": "SpotiVault/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=8, context=get_shared_ssl_context()) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception:
             continue
@@ -912,6 +1071,12 @@ def probe_url(url: str, clean_titles: bool = True, cfg: dict[str, Any] | None = 
         if len(audio_streams) >= 6:
             break
 
+    chapters = parse_video_chapters(
+        data.get("chapters"),
+        total_duration=float(data.get("duration") or 0),
+        clean_titles=clean_titles,
+    )
+
     return {
         "kind": "track",
         "url": data.get("webpage_url") or url,
@@ -925,6 +1090,7 @@ def probe_url(url: str, clean_titles: bool = True, cfg: dict[str, Any] | None = 
         "genre": (data.get("genre") or ""),
         "duration": data.get("duration") or 0,
         "thumbnail": thumb,
+        "chapters": chapters,
         "best_source": best_desc,
         "available_streams": audio_streams,
         "format_options": build_format_options(best_desc, best_native),
@@ -1345,16 +1511,21 @@ def extract_full_artwork_temp(file_path: str | Path) -> tuple[Path | None, bool]
 
 def extract_embedded_artwork(file_path: str | Path, track_id: str, mtime_ns: int) -> Path | None:
     """Extract embedded cover art to a compact Retina UI cache JPEG, or return custom/folder cover image."""
-    ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = Path(file_path)
+    cache_path = get_artwork_cache_path(track_id, mtime_ns)
+    # Fast hit path for formats that embed artwork natively (avoids Path.resolve() + mkdir on every request)
+    ext = path.suffix.lower()
+    if ext in {".mp3", ".m4a", ".mp4", ".flac"}:
+        if cache_path.exists() and cache_path.stat().st_size > 0:
+            return cache_path
     custom_art = get_custom_artwork_path(path)
     if custom_art.exists() and custom_art.stat().st_size > 0:
         return custom_art
-    cache_path = get_artwork_cache_path(track_id, mtime_ns)
     if cache_path.exists() and cache_path.stat().st_size > 0:
         return cache_path
 
-    tmp_path = cache_path.with_suffix(".tmp.jpg")
+    ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.stem}.{uuid.uuid4().hex[:6]}.tmp.jpg")
     cmd = [
         FFMPEG_BIN,
         "-y",
@@ -1819,6 +1990,12 @@ def get_preview_audio_path(file_path: str | Path, track_id: str, mtime_ns: int =
     cached = PREVIEW_CACHE_DIR / f"{key}.wav"
 
     with _PREVIEW_LOCK_GUARD:
+        if len(_PREVIEW_KEY_LOCKS) >= _MAX_PREVIEW_KEY_LOCKS:
+            for k in list(_PREVIEW_KEY_LOCKS.keys()):
+                if k != key and not _PREVIEW_KEY_LOCKS[k].locked():
+                    _PREVIEW_KEY_LOCKS.pop(k, None)
+                    if len(_PREVIEW_KEY_LOCKS) < _MAX_PREVIEW_KEY_LOCKS:
+                        break
         key_lock = _PREVIEW_KEY_LOCKS.setdefault(key, threading.Lock())
 
     with key_lock:
@@ -1897,16 +2074,69 @@ def _dir_tree_size_and_mtime(root: Path) -> tuple[int, float]:
     return total, latest
 
 
-def cleanup_stale_staging(max_age_seconds: int = 3600) -> dict[str, int]:
-    """Remove abandoned upload staging folders older than max_age_seconds."""
+def cleanup_stale_preview_cache(max_age_seconds: int = 3600) -> dict[str, int]:
+    """Remove stray temp WAV files and stale/excess entries from preview-cache/ safely."""
+    removed_files = 0
+    reclaimed_bytes = 0
+    if not PREVIEW_CACHE_DIR.exists():
+        return {"removed_files": 0, "reclaimed_bytes": 0}
+    cutoff = time.time() - max(0, int(max_age_seconds))
+    kept: list[tuple[float, int, Path]] = []
+    try:
+        for entry in list(PREVIEW_CACHE_DIR.iterdir()):
+            if not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            # Always clean up crashed/interrupted temporary decode files (e.g. .<hash>.<rand>.tmp.wav)
+            is_temp = entry.name.startswith(".") or ".tmp." in entry.name
+            if is_temp or max_age_seconds <= 0 or st.st_mtime < cutoff:
+                try:
+                    entry.unlink(missing_ok=True)
+                    removed_files += 1
+                    reclaimed_bytes += st.st_size
+                except OSError:
+                    pass
+            else:
+                kept.append((st.st_mtime, st.st_size, entry))
+        if len(kept) > MAX_PREVIEW_CACHE_FILES:
+            kept.sort(key=lambda item: item[0], reverse=True)
+            for _mt, sz, stale in kept[MAX_PREVIEW_CACHE_FILES:]:
+                try:
+                    stale.unlink(missing_ok=True)
+                    removed_files += 1
+                    reclaimed_bytes += sz
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return {"removed_files": removed_files, "reclaimed_bytes": reclaimed_bytes}
+
+
+def cleanup_stale_staging(
+    max_age_seconds: int = 3600,
+    *,
+    include_preview_cache: bool | None = None,
+) -> dict[str, int]:
+    """Remove abandoned upload staging folders older than max_age_seconds.
+
+    Skips `preview-cache/` during TTL sweeps (managed separately by `cleanup_stale_preview_cache`)
+    while still clearing everything on manual reset (`max_age_seconds <= 0`).
+    """
     removed_batches = 0
     reclaimed_bytes = 0
     if not STAGING_DIR.exists():
         return {"removed_batches": 0, "reclaimed_bytes": 0}
+    sweep_preview = (max_age_seconds <= 0) if include_preview_cache is None else bool(include_preview_cache)
+    preview_name = PREVIEW_CACHE_DIR.name
     cutoff = time.time() - max(0, int(max_age_seconds))
     try:
         for child in list(STAGING_DIR.iterdir()):
             try:
+                if child.name == preview_name and not sweep_preview:
+                    continue
                 if child.is_dir():
                     sz, latest_mtime = _dir_tree_size_and_mtime(child)
                     if max_age_seconds <= 0 or latest_mtime < cutoff:
@@ -1933,7 +2163,15 @@ def stage_uploaded_audio(
     rel_path: str = "",
 ) -> dict[str, Any]:
     """Stream an uploaded local audio file into staging, probe its tags/quality, and extract art preview."""
-    cleanup_stale_staging()
+    global _LAST_STAGING_CLEANUP_TS
+    now_mono = time.monotonic()
+    should_sweep = False
+    with _STAGING_CLEANUP_LOCK:
+        if batch_id is None or (now_mono - _LAST_STAGING_CLEANUP_TS) >= _STAGING_CLEANUP_MIN_INTERVAL:
+            _LAST_STAGING_CLEANUP_TS = now_mono
+            should_sweep = True
+    if should_sweep:
+        cleanup_stale_staging()
 
     if content_length <= 0:
         raise ValueError("Empty audio file")
@@ -2192,6 +2430,7 @@ class DownloadJob:
     embed_artwork: bool = True
     embed_metadata: bool = True
     normalize_lufs: bool = False
+    chapters: list[dict[str, Any]] = field(default_factory=list)
     cookie_args: list[str] = field(default_factory=list, repr=False)
     status: str = "queued"  # queued, downloading, processing, tagging, completed, error, cancelled
     progress: float = 0.0
@@ -2199,6 +2438,7 @@ class DownloadJob:
     eta: str = ""
     message: str = "Queued"
     output_path: str = ""
+    output_paths: list[str] = field(default_factory=list)
     detected_format: str = ""
     error: str = ""
     created_at: float = field(default_factory=time.time)
@@ -2219,12 +2459,14 @@ class DownloadJob:
             "genre": self.genre,
             "track_number": self.track_number,
             "thumbnail": self.thumbnail,
+            "chapter_count": len(self.chapters),
             "status": self.status,
             "progress": round(self.progress, 1),
             "speed": self.speed,
             "eta": self.eta,
             "message": self.message,
             "output_path": self.output_path,
+            "output_paths": self.output_paths,
             "detected_format": self.detected_format,
             "error": self.error,
             "created_at": self.created_at,
@@ -2269,6 +2511,34 @@ class DownloadManager:
     def enqueue(self, payload: dict[str, Any], cfg: dict[str, Any]) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
         target_dir = payload.get("target_dir") or cfg["download_dir"]
+        raw_chapters = payload.get("chapters")
+        clean_chapters: list[dict[str, Any]] = []
+        if isinstance(raw_chapters, list):
+            for idx, ch in enumerate(raw_chapters, start=1):
+                if not isinstance(ch, dict):
+                    continue
+                try:
+                    st_t = max(0.0, float(ch.get("start_time")))
+                    en_t = float(ch.get("end_time"))
+                except (TypeError, ValueError):
+                    continue
+                if en_t <= st_t:
+                    continue
+                ch_title = str(ch.get("title") or "").strip() or f"Track {idx}"
+                try:
+                    ch_num = int(ch.get("track_number") or idx)
+                except (TypeError, ValueError):
+                    ch_num = idx
+                clean_chapters.append(
+                    {
+                        "title": ch_title,
+                        "artist": str(ch.get("artist") or "").strip(),
+                        "track_number": max(1, ch_num),
+                        "start_time": round(st_t, 3),
+                        "end_time": round(en_t, 3),
+                    }
+                )
+
         job = DownloadJob(
             id=job_id,
             url=payload["url"].strip(),
@@ -2289,6 +2559,7 @@ class DownloadManager:
             embed_artwork=bool(payload.get("embed_artwork", cfg.get("embed_artwork", True))),
             embed_metadata=bool(payload.get("embed_metadata", cfg.get("embed_metadata", True))),
             normalize_lufs=bool(payload.get("normalize_lufs", cfg.get("normalize_lufs", False))),
+            chapters=clean_chapters,
             cookie_args=build_yt_dlp_cookie_args(cfg),
         )
         with self._lock:
@@ -2352,6 +2623,8 @@ class DownloadManager:
                 "organize_by_artist_album": old.organize_by_artist_album,
                 "embed_artwork": old.embed_artwork,
                 "embed_metadata": old.embed_metadata,
+                "normalize_lufs": old.normalize_lufs,
+                "chapters": list(old.chapters),
             }
             self._jobs.pop(job_id, None)
             if job_id in self._order:
@@ -2622,6 +2895,99 @@ class DownloadManager:
                                     job.fallback_artwork_url = str(ai_meta["fallback_artwork_url"]).strip()
                     except Exception as ai_exc:
                         safe_log(f"[LocalVault] Post-download AI tag skipped: {ai_exc}")
+
+                # Chapter auto-splitter mode: slice downloaded full audio into individual tagged album tracks
+                if job.chapters:
+                    dest_dir = self._resolve_output_dir(job)
+                    ext = downloaded_file.suffix.lower() or ".m4a"
+                    shared_art: Path | None = None
+                    if job.embed_artwork and job.thumbnail:
+                        try:
+                            shared_art = _prepare_artwork_file(
+                                artwork_url=job.thumbnail,
+                                fallback_artwork_url=job.fallback_artwork_url or None,
+                            )
+                        except Exception:
+                            shared_art = None
+
+                    created_paths: list[Path] = []
+                    total_ch = len(job.chapters)
+                    try:
+                        for idx, ch in enumerate(job.chapters, start=1):
+                            if job._cancelled:
+                                job.status = "cancelled"
+                                job.message = f"Cancelled after splitting {len(created_paths)}/{total_ch} tracks"
+                                return
+                            ch_title = str(ch.get("title") or f"Track {idx}").strip()
+                            ch_artist = str(ch.get("artist") or job.artist or "Unknown Artist").strip()
+                            ch_num = int(ch.get("track_number") or idx)
+                            job.status = "processing"
+                            job.progress = 83.0 + (idx - 1) / max(1, total_ch) * 15.0
+                            job.message = f"Splitting {idx}/{total_ch}: {ch_title}"
+
+                            ch_stem = sanitize_filename(f"{ch_num:02d} - {ch_title}")
+                            ch_dest = _unique_dest_path(dest_dir, ch_stem, ext)
+                            ch_tags = {
+                                "title": ch_title,
+                                "artist": ch_artist,
+                                "album": job.album or job.title or "Album",
+                                "album_artist": job.album_artist or job.artist,
+                                "year": job.year,
+                                "genre": job.genre,
+                                "track_number": ch_num,
+                                "track": f"{ch_num}/{total_ch}",
+                                "comment": f"Source: {target_url}",
+                            }
+                            split_cmd = build_chapter_split_command(
+                                downloaded_file,
+                                ch_dest,
+                                ch["start_time"],
+                                ch["end_time"],
+                                tags=ch_tags if job.embed_metadata else None,
+                                artwork_path=shared_art if job.embed_artwork else None,
+                            )
+                            proc_split = run_cmd(split_cmd, capture_output=True, timeout=180)
+                            if proc_split.returncode != 0 or not ch_dest.exists() or ch_dest.stat().st_size == 0:
+                                err_detail = decode_process_bytes(proc_split.stderr).strip()[-240:]
+                                ch_dest.unlink(missing_ok=True)
+                                raise RuntimeError(f"Failed splitting chapter \"{ch_title}\": {err_detail or 'ffmpeg error'}")
+
+                            if job.normalize_lufs:
+                                _normalize_audio_lufs_in_place(ch_dest)
+
+                            # Native RIFF ID3v2+APIC embedding for WAV chapter tracks
+                            if ext == ".wav" and (job.embed_metadata or (job.embed_artwork and shared_art)):
+                                try:
+                                    _write_wav_id3v2_metadata(
+                                        ch_dest,
+                                        tags=ch_tags if job.embed_metadata else {},
+                                        art_file=shared_art if job.embed_artwork else None,
+                                    )
+                                except Exception:
+                                    pass
+
+                            created_paths.append(ch_dest)
+                            if self._on_complete:
+                                self._on_complete(str(ch_dest))
+                    finally:
+                        if shared_art and shared_art.exists():
+                            shared_art.unlink(missing_ok=True)
+
+                    if not created_paths:
+                        raise RuntimeError("No chapter tracks were created")
+                    first_info = probe_audio_file(created_paths[0])
+                    job.output_path = str(created_paths[0])
+                    job.output_paths = [str(p) for p in created_paths]
+                    job.detected_format = (
+                        f"{first_info['ext'].upper()} · {len(created_paths)} tracks"
+                        if first_info.get("ext")
+                        else f"{len(created_paths)} tracks"
+                    )
+                    job.progress = 100.0
+                    job.status = "completed"
+                    job.completed_at = time.time()
+                    job.message = f"Split into {len(created_paths)} tracks in {dest_dir.name}"
+                    return
 
                 # Move into destination folder with clean filename
                 dest_dir = self._resolve_output_dir(job)
