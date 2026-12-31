@@ -65,6 +65,7 @@ def parse_spotify_prefs_local_dirs(content: str, *, check_exists: bool = True) -
     """Parse local-files directories from a Spotify prefs file across Windows, macOS, and Linux."""
     detected: list[str] = []
     seen_keys: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
     for match in re.finditer(r'local-files\.[^=]+="([^"]+)"', content or ""):
         raw = match.group(1)
         for candidate in raw.split(","):
@@ -83,9 +84,22 @@ def parse_spotify_prefs_local_dirs(content: str, *, check_exists: bool = True) -
                 continue
             norm = normalize_path(candidate) if (check_exists or os.path.isabs(candidate)) else candidate
             key = path_key(norm) if os.path.isabs(norm) else norm.lower()
-            if key not in seen_keys:
-                seen_keys.add(key)
-                detected.append(norm)
+            if key in seen_keys:
+                continue
+            inode_key: tuple[int, int] | None = None
+            if check_exists:
+                try:
+                    st = os.stat(norm)
+                    if st.st_ino:
+                        inode_key = (st.st_dev, st.st_ino)
+                except OSError:
+                    inode_key = None
+                if inode_key is not None and inode_key in seen_inodes:
+                    continue
+            seen_keys.add(key)
+            if inode_key is not None:
+                seen_inodes.add(inode_key)
+            detected.append(norm)
     return detected
 
 
