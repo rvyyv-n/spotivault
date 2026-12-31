@@ -34,7 +34,12 @@ function formatSize(bytes) {
 }
 
 function normKey(str) {
-  return String(str || "")
+  const s = String(str || "");
+  if (!s) return "";
+  if (/^[\x00-\x7F]*$/.test(s)) {
+    return s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  }
+  return s
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .normalize("NFKC")
@@ -112,6 +117,45 @@ function pathParentFolder(relPath) {
 
 function stripExt(filename) {
   return String(filename || "").replace(/\.[^.]+$/, "");
+}
+
+const LV_COLLATOR =
+  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator(undefined, { sensitivity: "base" })
+    : null;
+
+function compareLocaleText(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  return LV_COLLATOR ? LV_COLLATOR.compare(sa, sb) : sa.localeCompare(sb);
+}
+
+const _TRACK_META_CACHE = typeof WeakMap === "function" ? new WeakMap() : null;
+
+function getTrackSearchMeta(track) {
+  if (!track || typeof track !== "object") {
+    return { normTitle: "", normStem: "", normArtist: "", normPrimary: "", normAlbum: "", haystack: "", folderKey: "" };
+  }
+  if (_TRACK_META_CACHE) {
+    const hit = _TRACK_META_CACHE.get(track);
+    if (hit) return hit;
+  }
+  const title = String(track.title || "");
+  const artist = String(track.artist || "");
+  const primary = String(track.primary_artist || "");
+  const album = String(track.album || "");
+  const ext = String(track.ext || "");
+  const meta = {
+    normTitle: normKey(title),
+    normStem: normKey(stripExt(track.filename)),
+    normArtist: normKey(artist === "Unknown Artist" ? "" : artist),
+    normPrimary: normKey(primary === "Unknown Artist" ? "" : primary),
+    normAlbum: normKey(album === "Unknown Album" ? "" : album),
+    haystack: `${title}\0${artist}\0${primary}\0${album}\0${ext}`.toLowerCase(),
+    folderKey: normalizePathKey(track.folder),
+  };
+  if (_TRACK_META_CACHE) _TRACK_META_CACHE.set(track, meta);
+  return meta;
 }
 
 async function api(path, options = {}) {
@@ -341,8 +385,9 @@ function resolveSpotifyItem(track, spotifyIndexOrItems) {
   const importedByLocalUri = isIndex ? spotifyIndexOrItems.importedByLocalUri : null;
   if (!allItems?.length) return null;
 
-  const tTitle = normKey(track.title);
-  const tStem = normKey(stripExt(track.filename));
+  const tMeta = getTrackSearchMeta(track);
+  const tTitle = tMeta.normTitle;
+  const tStem = tMeta.normStem;
   if (!tTitle && !tStem) return null;
 
   let candidates;
@@ -355,9 +400,9 @@ function resolveSpotifyItem(track, spotifyIndexOrItems) {
     candidates = allItems;
   }
 
-  const tArtist = normKey(track.artist === "Unknown Artist" ? "" : track.artist);
-  const tPrimary = normKey(track.primary_artist === "Unknown Artist" ? "" : track.primary_artist);
-  const tAlbum = normKey(track.album === "Unknown Album" ? "" : track.album);
+  const tArtist = tMeta.normArtist;
+  const tPrimary = tMeta.normPrimary;
+  const tAlbum = tMeta.normAlbum;
   const tDur = Number(track.duration) || 0;
 
   let bestLocal = null;
@@ -876,8 +921,9 @@ async function playInSpotifyContext(spItem, spotifyIndexOrItems = [], contextTra
   };
 
   if (contextTracks?.length) {
+    const resolvedMap = opts.resolvedMap instanceof Map ? opts.resolvedMap : null;
     for (const tr of contextTracks) {
-      const res = resolveSpotifyItem(tr, spIndex);
+      const res = resolvedMap ? resolvedMap.get(tr.id) : resolveSpotifyItem(tr, spIndex);
       if (res) pushIfPlayable(res);
     }
   }
@@ -1167,6 +1213,7 @@ function getTrackArtistsList(track) {
 
 
 const LIBRARY_CACHE_KEY = "lv-library-cache-v2";
+const MAX_SESSION_STORAGE_TRACKS = 4000;
 const EMPTY_LIBRARY = {
   tracks: [],
   albums: [],
@@ -1177,27 +1224,143 @@ const EMPTY_LIBRARY = {
   stats: {},
 };
 
+// Module-level caches survive Spicetify route unmounts so ETag/304 & instant remount work even at 15k+ tracks
+let _memLibraryCache = null;
+let _memLibraryEtag = "";
+let _memLibraryVersion = null;
+let _memConfigCache = null;
+let _memSpotifyItemsCache = null;
+let _memSpotifyItemsSig = "";
+let _lastCachedLibSig = "";
+let _pendingStorageWriteId = null;
+
 function readCachedLibrary() {
+  if (_memLibraryCache && Array.isArray(_memLibraryCache.tracks)) {
+    return _memLibraryCache;
+  }
   try {
     const raw = sessionStorage.getItem(LIBRARY_CACHE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.tracks)) return parsed;
+      if (parsed && Array.isArray(parsed.tracks)) {
+        _memLibraryCache = parsed;
+        if (typeof parsed.library_version === "number") _memLibraryVersion = parsed.library_version;
+        return parsed;
+      }
     }
   } catch {}
   return EMPTY_LIBRARY;
 }
 
-let _lastCachedLibSig = "";
-function writeCachedLibrary(lib) {
-  try {
-    if (lib && Array.isArray(lib.tracks)) {
-      const st = lib.stats || {};
-      const sig = `${lib.tracks.length}:${lib.albums?.length || 0}:${lib.artists?.length || 0}:${st.total_size || 0}:${st.scanned_at || 0}`;
-      if (sig === _lastCachedLibSig) return;
-      _lastCachedLibSig = sig;
-      sessionStorage.setItem(LIBRARY_CACHE_KEY, JSON.stringify(lib));
+function getCachedLibraryVersion() {
+  return _memLibraryVersion;
+}
+
+function readCachedConfig() {
+  return _memConfigCache;
+}
+
+function writeCachedConfig(cfg) {
+  if (cfg && typeof cfg === "object") _memConfigCache = cfg;
+}
+
+function computeSpotifyItemsSig(items) {
+  if (!Array.isArray(items) || !items.length) return "0";
+  let importedCount = 0;
+  let hash = 2166136261;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it?.isCloudImport) importedCount++;
+    const u = String(it?.uri || "");
+    for (let j = 0; j < u.length; j++) {
+      hash ^= u.charCodeAt(j);
+      hash = Math.imul(hash, 16777619);
     }
-  } catch {}
+  }
+  return `${items.length}:${importedCount}:${hash >>> 0}`;
+}
+
+function readCachedSpotifyItems() {
+  return Array.isArray(_memSpotifyItemsCache) ? _memSpotifyItemsCache : [];
+}
+
+function writeCachedSpotifyItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  const nextSig = computeSpotifyItemsSig(list);
+  if (_memSpotifyItemsCache && nextSig === _memSpotifyItemsSig) {
+    return { changed: false, items: _memSpotifyItemsCache };
+  }
+  _memSpotifyItemsCache = list;
+  _memSpotifyItemsSig = nextSig;
+  return { changed: true, items: list };
+}
+
+function writeCachedLibrary(lib) {
+  if (!lib || !Array.isArray(lib.tracks)) return;
+  if (typeof lib.library_version === "number" && lib.library_version !== _memLibraryVersion) {
+    _memLibraryEtag = "";
+  }
+  _memLibraryCache = lib;
+  if (typeof lib.library_version === "number") _memLibraryVersion = lib.library_version;
+
+  const st = lib.stats || {};
+  const sig = `${lib.library_version ?? ""}:${lib.tracks.length}:${lib.albums?.length || 0}:${lib.artists?.length || 0}:${st.total_size || 0}:${st.scanned_at || 0}`;
+  if (sig === _lastCachedLibSig) return;
+
+  // Skip sessionStorage serialization above ~4,000 tracks to avoid main-thread stalls & 5MB quota errors
+  if (lib.tracks.length > MAX_SESSION_STORAGE_TRACKS) {
+    _lastCachedLibSig = sig;
+    try {
+      sessionStorage.removeItem(LIBRARY_CACHE_KEY);
+    } catch {}
+    return;
+  }
+
+  const persist = () => {
+    _pendingStorageWriteId = null;
+    try {
+      sessionStorage.setItem(LIBRARY_CACHE_KEY, JSON.stringify(lib));
+      _lastCachedLibSig = sig;
+    } catch {
+      try {
+        sessionStorage.removeItem(LIBRARY_CACHE_KEY);
+      } catch {}
+    }
+  };
+
+  if (typeof requestIdleCallback === "function") {
+    if (_pendingStorageWriteId !== null && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(_pendingStorageWriteId);
+    }
+    _pendingStorageWriteId = requestIdleCallback(persist, { timeout: 1500 });
+  } else if (typeof setTimeout === "function") {
+    if (_pendingStorageWriteId !== null && typeof clearTimeout === "function") {
+      clearTimeout(_pendingStorageWriteId);
+    }
+    _pendingStorageWriteId = setTimeout(persist, 0);
+  } else {
+    persist();
+  }
+}
+
+async function fetchLibrarySnapshot({ scan = false, forceFull = false } = {}) {
+  const headers = {};
+  if (!forceFull && _memLibraryEtag && _memLibraryCache) {
+    headers["If-None-Match"] = _memLibraryEtag;
+  }
+  const url = `${API_BASE}/api/library${scan ? "?scan=1" : ""}`;
+  const res = await fetch(url, { headers });
+  const respEtag = res.headers?.get?.("ETag") || "";
+  if (res.status === 304 && _memLibraryCache) {
+    if (respEtag) _memLibraryEtag = respEtag;
+    return { notModified: true, etag: _memLibraryEtag, library: _memLibraryCache };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  writeCachedLibrary(data);
+  if (respEtag) _memLibraryEtag = respEtag;
+  return { notModified: false, etag: respEtag, library: data };
 }
 

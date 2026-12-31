@@ -130,7 +130,7 @@ def path_key(path: str | Path, *, resolve: bool = False) -> str:
     return target
 
 
-def is_hidden_or_system_dir(path: str | Path) -> bool:
+def is_hidden_or_system_dir(path: str | Path, *, st: os.stat_result | None = None) -> bool:
     """Return True if a directory should be skipped during recursive library scans."""
     p = Path(path)
     name = p.name
@@ -140,9 +140,28 @@ def is_hidden_or_system_dir(path: str | Path) -> bool:
         return True
     if IS_WINDOWS:
         try:
-            attrs = getattr(os.stat(p), "st_file_attributes", 0)
+            st_obj = st if st is not None else os.stat(p)
+            attrs = getattr(st_obj, "st_file_attributes", 0)
             hidden_bit = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
             # Only skip HIDDEN directories (not SYSTEM-only, which Windows sets on custom-icon desktop.ini folders)
+            if attrs & hidden_bit:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def is_hidden_or_system_dir_entry(entry: os.DirEntry[str]) -> bool:
+    """Fast DirEntry variant of is_hidden_or_system_dir (0 extra NTFS stat syscalls on Windows)."""
+    name = entry.name
+    if not name:
+        return False
+    if name.startswith(".") or name.lower() in _HIDDEN_SYSTEM_DIR_NAMES:
+        return True
+    if IS_WINDOWS:
+        try:
+            attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+            hidden_bit = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
             if attrs & hidden_bit:
                 return True
         except OSError:

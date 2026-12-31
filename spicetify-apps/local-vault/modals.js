@@ -1545,7 +1545,7 @@ function ArtistMergeModal({ library, config, prefillSource = "", onClose, onMerg
 // ---------------------------------------------------------------------------
 // Settings Modal (Folders, Formats, AI Provider & Connection Test)
 // ---------------------------------------------------------------------------
-function SettingsModal({ config, osLabels, onClose, onSaved }) {
+function SettingsModal({ config, hostOs, osLabels, updateInfo: initialUpdateInfo, onUpdateInfo, onClose, onSaved }) {
   const React = getReact();
   const h = React.createElement;
 
@@ -1582,6 +1582,8 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
   const [picking, setPicking] = React.useState(null); // "download" | "watched" | "cookies" | null
   const [manualWatchedDir, setManualWatchedDir] = React.useState("");
   const [confirmOrganizeOpen, setConfirmOrganizeOpen] = React.useState(false);
+  const [updateInfo, setUpdateInfo] = React.useState(initialUpdateInfo || null);
+  const [copiedUpdateCmd, setCopiedUpdateCmd] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
   React.useEffect(() => {
@@ -1591,7 +1593,37 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
     api("/api/storage")
       .then((r) => setStorageStats(r.storage))
       .catch(() => {});
+    api("/api/update-check")
+      .then((r) => {
+        setUpdateInfo(r);
+        if (onUpdateInfo) onUpdateInfo(r);
+      })
+      .catch(() => {});
   }, []);
+
+  const updateCommand = React.useMemo(() => {
+    const osKey = hostOs || detectClientOs();
+    const fromApi = updateInfo?.update_commands?.[osKey];
+    if (fromApi) return fromApi;
+    return osKey === "windows"
+      ? "git pull; powershell -ExecutionPolicy Bypass -File .\\install.ps1"
+      : "git pull && ./install.sh";
+  }, [hostOs, updateInfo]);
+
+  function handleCopyUpdateCmd() {
+    const cmd = updateCommand;
+    if (!cmd) return;
+    const done = () => {
+      setCopiedUpdateCmd(true);
+      notify("Update command copied");
+      setTimeout(() => setCopiedUpdateCmd(false), 2000);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(cmd).then(done).catch(() => notify("Copy failed — select and copy manually", true));
+    } else {
+      notify("Select and copy the update command manually");
+    }
+  }
 
   async function handleCleanupStorage() {
     setCleaningStorage(true);
@@ -1842,7 +1874,13 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
           h(
             "div",
             { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
-            h("h2", { style: { margin: 0, fontSize: 19 } }, "Settings"),
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "baseline", gap: 8 } },
+              h("h2", { style: { margin: 0, fontSize: 19 } }, "Settings"),
+              updateInfo?.current_version &&
+                h("span", { style: { fontSize: 12, color: "var(--lv-subtext)" } }, `v${updateInfo.current_version}`)
+            ),
             h("button", { type: "button", className: "lv-btn lv-btn-icon", onClick: onClose }, h(Icon, { name: "close" }))
           ),
           h(
@@ -1869,6 +1907,50 @@ function SettingsModal({ config, osLabels, onClose, onSaved }) {
         h(
           "div",
           { className: "lv-settings-body" },
+          updateInfo?.update_available &&
+            h(
+              "div",
+              { className: "lv-update-banner" },
+              h(
+                "div",
+                { className: "lv-update-banner-head" },
+                h(
+                  "div",
+                  null,
+                  h(
+                    "div",
+                    { style: { fontSize: 13, fontWeight: 600 } },
+                    `Update available: v${updateInfo.latest_version}`
+                  ),
+                  h(
+                    "div",
+                    { style: { fontSize: 11.5, color: "var(--lv-subtext)", marginTop: 2 } },
+                    `Installed v${updateInfo.current_version} · Run in your SpotiVault folder to update both app and companion`
+                  )
+                ),
+                updateInfo.release_url &&
+                  h(
+                    "a",
+                    {
+                      className: "lv-btn lv-btn-sm lv-btn-ghost",
+                      href: updateInfo.release_url,
+                      target: "_blank",
+                      rel: "noopener noreferrer",
+                    },
+                    "Release notes"
+                  )
+              ),
+              h(
+                "div",
+                { className: "lv-update-cmd-row" },
+                h("code", { className: "lv-code lv-update-cmd" }, updateCommand),
+                h(
+                  "button",
+                  { type: "button", className: "lv-btn lv-btn-sm", onClick: handleCopyUpdateCmd },
+                  copiedUpdateCmd ? "Copied" : "Copy"
+                )
+              )
+            ),
           activeTab === "folders" &&
             h(
               React.Fragment,

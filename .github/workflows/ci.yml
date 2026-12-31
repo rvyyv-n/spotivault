@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Compile companion Python modules
+        shell: bash
+        run: python -m py_compile local-vault-companion/*.py
+
+      - name: Run Python unit tests
+        shell: bash
+        run: python -m unittest discover -s tests -v
+
+      - name: Syntax check Spicetify JS files
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(spicetify-apps/local-vault/*.js spicetify-extensions/*.js)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No JS files found to check"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: Run frontend bundle & performance tests
+        shell: bash
+        run: node tests/test_frontend_perf.mjs

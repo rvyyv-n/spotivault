@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import difflib
+import gzip
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -34,6 +36,7 @@ from platform_utils import (
     IS_WINDOWS,
     atomic_replace,
     is_hidden_or_system_dir,
+    is_hidden_or_system_dir_entry,
     move_to_trash,
     normalize_path,
     path_key,
@@ -42,6 +45,7 @@ from platform_utils import (
 )
 from media_engine import (
     STAGING_DIR,
+    _prepare_artwork_file,
     compact_jpeg_image,
     convert_audio_file,
     delete_staging_batch,
@@ -293,6 +297,8 @@ class LibraryIndex:
         self._version = 0
         self._snap_cache_key: tuple[Any, ...] | None = None
         self._snap_cache_val: dict[str, Any] | None = None
+        self._snap_encoded_key: tuple[Any, ...] | None = None
+        self._snap_encoded_val: tuple[str, bytes] | None = None
         self._pair_map: dict[str, str] = {}
         self._pair_map_version: int = -1
         self._init_db()
@@ -301,11 +307,12 @@ class LibraryIndex:
         self._version += 1
         self._snap_cache_key = None
         self._snap_cache_val = None
+        self._snap_encoded_key = None
+        self._snap_encoded_val = None
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
         """Open a SQLite connection and ALWAYS close it on exit (prevents FD leaks)."""
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self._db_path), timeout=15)
         conn.row_factory = sqlite3.Row
         try:
@@ -314,17 +321,20 @@ class LibraryIndex:
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-2000")
             yield conn
-            conn.commit()
+            if not readonly:
+                conn.commit()
         except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            if not readonly:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             raise
         finally:
             conn.close()
 
     def _init_db(self) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
@@ -361,6 +371,9 @@ class LibraryIndex:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_folder ON tracks(folder)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_title_nocase ON tracks(title COLLATE NOCASE)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_has_artwork ON tracks(has_artwork)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_duration ON tracks(duration)")
             conn.commit()
 
     def _upsert_track(self, conn: sqlite3.Connection, info: dict[str, Any]) -> str:
@@ -450,33 +463,109 @@ class LibraryIndex:
         info["id"] = tid
         return info
 
+    @staticmethod
+    def _dedupe_watched_roots(watched_dirs: list[str] | None) -> list[str]:
+        """Normalize watched directories and prune redundant nested subtrees so each folder is walked once."""
+        normed: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for raw_dir in watched_dirs or []:
+            raw_s = str(raw_dir or "").strip()
+            if not raw_s:
+                continue
+            nd = normalize_path(raw_s)
+            pk = path_key(nd).replace("\\", "/")
+            if len(pk) > 1:
+                pk = pk.rstrip("/")
+            if pk and pk not in seen:
+                seen.add(pk)
+                normed.append((pk, nd))
+        # Sort shortest prefix first so parent directories always precede nested children
+        normed.sort(key=lambda item: len(item[0]))
+        kept: list[tuple[str, str]] = []
+        for pk, nd in normed:
+            covered = False
+            for parent_pk, _ in kept:
+                if parent_pk == "/":
+                    if pk.startswith("/"):
+                        covered = True
+                        break
+                elif pk == parent_pk or pk.startswith(parent_pk + "/"):
+                    covered = True
+                    break
+            if not covered:
+                kept.append((pk, nd))
+        return [nd for _, nd in kept]
+
+    def _iter_watched_audio_entries(
+        self,
+        watched_dirs: list[str] | None,
+    ) -> Iterator[tuple[str, str, int, int]]:
+        """Yield `(path_key, normalized_path, mtime_ns, size)` using `os.scandir()` (zero extra Windows stat syscalls)."""
+        roots = self._dedupe_watched_roots(watched_dirs)
+        seen_keys: set[str] = set()
+        audio_exts = AUDIO_EXTENSIONS
+        normcase = os.path.normcase if IS_WINDOWS else None
+
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            stack = [root]
+            while stack:
+                cur_dir = stack.pop()
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if not name or name.startswith("."):
+                                continue
+                            try:
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_dir:
+                                if not is_hidden_or_system_dir_entry(entry):
+                                    stack.append(entry.path)
+                                continue
+                            dot_idx = name.rfind(".")
+                            if dot_idx <= 0:
+                                continue
+                            if name[dot_idx:].lower() not in audio_exts:
+                                continue
+                            full = entry.path
+                            fkey = normcase(full) if normcase is not None else full
+                            if fkey in seen_keys:
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            seen_keys.add(fkey)
+                            yield fkey, full, st.st_mtime_ns, st.st_size
+                except OSError:
+                    continue
+
     def compute_watched_fingerprint(self, watched_dirs: list[str]) -> tuple[tuple[str, int, int], ...]:
         """Lightweight (path_key, mtime_ns, size) audio file snapshot for background folder watching."""
-        seen: dict[str, tuple[int, int]] = {}
-        for raw_dir in watched_dirs or []:
-            root = Path(normalize_path(raw_dir))
-            if not root.exists() or not root.is_dir():
-                continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [
-                    d for d in dirnames if not is_hidden_or_system_dir(os.path.join(dirpath, d))
-                ]
-                for fname in filenames:
-                    if fname.startswith("."):
-                        continue
-                    ext = os.path.splitext(fname)[1].lower()
-                    if ext not in AUDIO_EXTENSIONS:
-                        continue
-                    full = normalize_path(os.path.join(dirpath, fname))
-                    fkey = path_key(full)
-                    if fkey in seen:
-                        continue
-                    try:
-                        st = os.stat(full)
-                        seen[fkey] = (st.st_mtime_ns, st.st_size)
-                    except OSError:
-                        continue
-        return tuple(sorted((k, v[0], v[1]) for k, v in seen.items()))
+        items = [(fkey, mt, sz) for fkey, _full, mt, sz in self._iter_watched_audio_entries(watched_dirs)]
+        items.sort(key=lambda x: x[0])
+        return tuple(items)
+
+    def compute_watched_digest(self, watched_dirs: list[str]) -> tuple[int, int, int]:
+        """Order-independent O(1)-memory digest of watched audio files for idle folder watcher ticks."""
+        count = 0
+        acc_xor = 0
+        acc_sum = 0
+        mask64 = (1 << 64) - 1
+        for fkey, _full, mt, sz in self._iter_watched_audio_entries(watched_dirs):
+            h_bytes = hashlib.blake2b(
+                f"{fkey}\0{mt}\0{sz}".encode("utf-8", errors="surrogatepass"),
+                digest_size=8,
+            ).digest()
+            val = int.from_bytes(h_bytes, "little")
+            count += 1
+            acc_xor ^= val
+            acc_sum = (acc_sum + val) & mask64
+        return (count, acc_xor, acc_sum)
 
     def scan_directories(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
         """Incrementally scan all watched directories for audio files.
@@ -491,37 +580,15 @@ class LibraryIndex:
     def _scan_directories_serialized(self, watched_dirs: list[str], force: bool = False) -> dict[str, int]:
         # Map canonical path_key -> (normalized_path, mtime_ns, size) so Windows case/slash variants never duplicate rows
         discovered: dict[str, tuple[str, int, int]] = {}
-        for raw_dir in watched_dirs:
-            root = Path(normalize_path(raw_dir))
-            if not root.exists() or not root.is_dir():
-                continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                # Skip dotfiles, macOS metadata, Windows $RECYCLE.BIN / System Volume Information / HIDDEN+SYSTEM dirs
-                dirnames[:] = [
-                    d for d in dirnames if not is_hidden_or_system_dir(os.path.join(dirpath, d))
-                ]
-                for fname in filenames:
-                    if fname.startswith("."):
-                        continue
-                    ext = os.path.splitext(fname)[1].lower()
-                    if ext not in AUDIO_EXTENSIONS:
-                        continue
-                    full = normalize_path(os.path.join(dirpath, fname))
-                    fkey = path_key(full)
-                    if fkey in discovered:
-                        continue
-                    try:
-                        st = os.stat(full)
-                        discovered[fkey] = (full, st.st_mtime_ns, st.st_size)
-                    except OSError:
-                        continue
+        for fkey, full, mt, sz in self._iter_watched_audio_entries(watched_dirs):
+            discovered[fkey] = (full, mt, sz)
 
         added = 0
         updated = 0
         removed = 0
 
         # Step 1: Read existing index state under a brief lock, then release immediately
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect(readonly=True) as conn:
             existing_by_key: dict[str, tuple[str, int, int]] = {}
             duplicate_db_paths: list[str] = []
             for row in conn.execute("SELECT path, mtime_ns, size FROM tracks"):
@@ -567,32 +634,33 @@ class LibraryIndex:
                         conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in actually_stale])
                         removed += len(actually_stale)
 
-                cur_rows_by_key: dict[str, tuple[str, int, int]] = {}
-                for row in conn.execute("SELECT path, mtime_ns, size FROM tracks"):
-                    cur_rows_by_key[path_key(row["path"])] = (row["path"], row["mtime_ns"], row["size"])
+                if probed:
+                    cur_rows_by_key: dict[str, tuple[str, int, int]] = {}
+                    for row in conn.execute("SELECT path, mtime_ns, size FROM tracks"):
+                        cur_rows_by_key[path_key(row["path"])] = (row["path"], row["mtime_ns"], row["size"])
 
-                for fkey, _path_str, info in probed:
-                    if not info:
-                        continue
-                    # Skip if file was deleted/moved or rewritten on disk while ffprobe was running
-                    try:
-                        live_st = os.stat(info["path"])
-                    except OSError:
-                        continue
-                    if live_st.st_mtime_ns != info["mtime_ns"] or live_st.st_size != info["size"]:
-                        continue
-                    # Skip if another writer (e.g. Tag Editor) updated this DB row since Step 1
-                    orig_ex = existing_by_key.get(fkey)
-                    cur_ex = cur_rows_by_key.get(fkey)
-                    if cur_ex is not None and cur_ex != orig_ex:
-                        continue
-                    if cur_ex is not None and cur_ex[0] != info["path"]:
-                        conn.execute("DELETE FROM tracks WHERE path = ?", (cur_ex[0],))
-                    self._upsert_track(conn, info)
-                    if orig_ex is not None:
-                        updated += 1
-                    else:
-                        added += 1
+                    for fkey, _path_str, info in probed:
+                        if not info:
+                            continue
+                        # Skip if file was deleted/moved or rewritten on disk while ffprobe was running
+                        try:
+                            live_st = os.stat(info["path"])
+                        except OSError:
+                            continue
+                        if live_st.st_mtime_ns != info["mtime_ns"] or live_st.st_size != info["size"]:
+                            continue
+                        # Skip if another writer (e.g. Tag Editor) updated this DB row since Step 1
+                        orig_ex = existing_by_key.get(fkey)
+                        cur_ex = cur_rows_by_key.get(fkey)
+                        if cur_ex is not None and cur_ex != orig_ex:
+                            continue
+                        if cur_ex is not None and cur_ex[0] != info["path"]:
+                            conn.execute("DELETE FROM tracks WHERE path = ?", (cur_ex[0],))
+                        self._upsert_track(conn, info)
+                        if orig_ex is not None:
+                            updated += 1
+                        else:
+                            added += 1
 
                 conn.commit()
                 if added or updated or removed:
@@ -611,12 +679,34 @@ class LibraryIndex:
         watched_dirs: list[str] | None = None,
         aliases: dict[str, str] | None = None,
     ) -> int:
-        """Background pre-warm ONLY distinct canonical album covers & top singles missing from art-cache."""
+        """Background pre-warm up to `max_items` canonical album covers & top singles missing from art-cache."""
         try:
+            limit = max(0, int(max_items))
+            if limit == 0:
+                return 0
             cfg = load_config() if (watched_dirs is None or aliases is None) else None
             w_dirs = watched_dirs if watched_dirs is not None else (cfg.get("watched_dirs") or [])
             al_map = aliases if aliases is not None else (cfg.get("artist_aliases") or {})
             snap = self.get_library_snapshot(w_dirs, aliases=al_map)
+
+            # Scan art-cache once to avoid per-track stat / Path.resolve() storms on cold startup
+            existing_art: dict[str, int] = {}
+            has_custom_files = False
+            if ART_CACHE_DIR.is_dir():
+                try:
+                    with os.scandir(ART_CACHE_DIR) as it:
+                        for entry in it:
+                            if entry.is_file(follow_symlinks=False):
+                                try:
+                                    sz = entry.stat(follow_symlinks=False).st_size
+                                except OSError:
+                                    continue
+                                if sz > 0:
+                                    existing_art[entry.name] = sz
+                                    if entry.name.startswith("custom-"):
+                                        has_custom_files = True
+                except OSError:
+                    pass
 
             # Collect unique canonical track IDs actually referenced by UI artwork_url (deduplicates album siblings!)
             referenced_ids: list[str] = []
@@ -629,8 +719,6 @@ class LibraryIndex:
                         seen_ids.add(ref_id)
                         referenced_ids.append(ref_id)
             for t in snap.get("tracks") or []:
-                if len(referenced_ids) >= max_items + len(snap.get("albums") or []):
-                    break
                 url = t.get("artwork_url") or ""
                 if url.startswith("/api/artwork/"):
                     ref_id = url[len("/api/artwork/"):].split("?", 1)[0]
@@ -644,12 +732,15 @@ class LibraryIndex:
             tracks_by_id = {t["id"]: t for t in (snap.get("tracks") or [])}
             targets: list[dict[str, Any]] = []
             for tid in referenced_ids:
+                if len(targets) >= limit:
+                    break
                 tr = tracks_by_id.get(tid)
                 if not tr:
                     continue
-                cache_p = get_artwork_cache_path(tr["id"], tr["mtime_ns"])
-                custom_p = get_custom_artwork_path(tr["path"])
-                if (cache_p.exists() and cache_p.stat().st_size > 0) or (custom_p.exists() and custom_p.stat().st_size > 0):
+                cache_name = get_artwork_cache_path(tr["id"], tr["mtime_ns"]).name
+                if cache_name in existing_art:
+                    continue
+                if has_custom_files and get_custom_artwork_path(tr["path"]).name in existing_art:
                     continue
                 targets.append(tr)
 
@@ -677,6 +768,27 @@ class LibraryIndex:
         if not ART_CACHE_DIR.exists():
             return {"removed_files": 0, "compacted_files": 0, "reclaimed_bytes": 0, "kept_files": 0}
 
+        # Scan art-cache once upfront so we skip 15k+ Path.resolve() calls when no custom-*.jpg exists
+        existing_entries: list[tuple[str, Path, int]] = []
+        existing_custom_names: set[str] = set()
+        try:
+            with os.scandir(ART_CACHE_DIR) as it:
+                for entry in it:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        sz = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    existing_entries.append((entry.name, Path(entry.path), sz))
+                    if entry.name.startswith("custom-"):
+                        existing_custom_names.add(entry.name)
+        except OSError:
+            return {"removed_files": 0, "compacted_files": 0, "reclaimed_bytes": 0, "kept_files": 0}
+
+        if not existing_entries:
+            return {"removed_files": 0, "compacted_files": 0, "reclaimed_bytes": 0, "kept_files": 0}
+
         cfg = load_config() if (watched_dirs is None or aliases is None) else None
         w_dirs = watched_dirs if watched_dirs is not None else (cfg.get("watched_dirs") or [])
         al_map = aliases if aliases is not None else (cfg.get("artist_aliases") or {})
@@ -687,9 +799,10 @@ class LibraryIndex:
 
         # 1. Keep ONLY track cache files actually referenced by the unified UI snapshot (1 per album + singles)
         for t in snap.get("tracks") or []:
-            custom_p = get_custom_artwork_path(t["path"])
-            if custom_p.exists():
-                keep_names.add(custom_p.name)
+            if existing_custom_names:
+                cname = get_custom_artwork_path(t["path"]).name
+                if cname in existing_custom_names:
+                    keep_names.add(cname)
             url = t.get("artwork_url") or ""
             if url.startswith("/api/artwork/"):
                 ref_id = url[len("/api/artwork/"):].split("?", 1)[0]
@@ -708,13 +821,9 @@ class LibraryIndex:
         reclaimed_bytes = 0
         kept_files = 0
 
-        for child in list(ART_CACHE_DIR.iterdir()):
-            if not child.is_file():
-                continue
-            fname = child.name
+        for fname, child, sz in existing_entries:
             if fname not in keep_names or ".tmp." in fname or fname.endswith(".tmp.jpg"):
                 try:
-                    sz = child.stat().st_size
                     child.unlink(missing_ok=True)
                     removed_files += 1
                     reclaimed_bytes += sz
@@ -725,7 +834,6 @@ class LibraryIndex:
             kept_files += 1
             if compact_oversized and not fname.startswith("custom-") and fname.endswith(".jpg"):
                 try:
-                    sz = child.stat().st_size
                     threshold = 65_000 if fname.startswith("artist-") else 55_000
                     if sz > threshold:
                         saved = compact_jpeg_image(child)
@@ -854,9 +962,103 @@ class LibraryIndex:
         }
 
     def get_track(self, track_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect(readonly=True) as conn:
             row = conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
             return self._row_to_dict(row) if row else None
+
+    def list_track_ids(self) -> list[str]:
+        with self._lock, self._connect(readonly=True) as conn:
+            rows = conn.execute("SELECT id FROM tracks ORDER BY added_at DESC").fetchall()
+            return [str(r["id"]) for r in rows]
+
+    def find_track_for_lyrics(
+        self,
+        title: str,
+        artist: str = "",
+        duration: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """Fast O(log N) indexed SQLite lookup for /api/lyrics/lookup (avoids rebuilding library snapshot)."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            return None
+        with self._lock, self._connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tracks WHERE title = ? COLLATE NOCASE ORDER BY spotify_compatible DESC, bitrate DESC",
+                (clean_title,),
+            ).fetchall()
+        if not rows:
+            return None
+        a_low = (artist or "").strip().lower()
+        for row in rows:
+            tr = self._row_to_dict(row)
+            tr_a = str(tr.get("artist") or "").strip().lower()
+            if a_low and tr_a and a_low not in tr_a and tr_a not in a_low:
+                continue
+            tr_d = float(tr.get("duration") or 0)
+            if duration > 0 and tr_d > 0 and abs(tr_d - duration) > 8.0:
+                continue
+            return tr
+        return None
+
+    def compute_library_etag(
+        self,
+        watched_dirs: list[str],
+        aliases: dict[str, str] | None = None,
+        *,
+        deduplicate_pairs: bool = True,
+        fold_single_track_albums: bool = False,
+    ) -> str:
+        """Compute deterministic ETag backed by library_version + snapshot config without querying SQLite."""
+        norm_watched = tuple(path_key(normalize_path(d)) for d in watched_dirs)
+        al_items = tuple(sorted((aliases or {}).items()))
+        cfg_blob = json.dumps(
+            [norm_watched, al_items, bool(deduplicate_pairs), bool(fold_single_track_albums)],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        cfg_sig = hashlib.sha1(cfg_blob).hexdigest()[:10]
+        return f'"lv-{self._version}-{cfg_sig}"'
+
+    def get_library_snapshot_encoded(
+        self,
+        watched_dirs: list[str],
+        aliases: dict[str, str] | None = None,
+        *,
+        deduplicate_pairs: bool = True,
+        fold_single_track_albums: bool = False,
+    ) -> tuple[str, bytes]:
+        """Return cached `(etag, gzip_json_bytes)` for GET /api/library (zero repeat json.dumps/gzip)."""
+        etag = self.compute_library_etag(
+            watched_dirs,
+            aliases=aliases,
+            deduplicate_pairs=deduplicate_pairs,
+            fold_single_track_albums=fold_single_track_albums,
+        )
+        enc_key = (self._version, etag)
+        with self._lock:
+            if self._snap_encoded_key == enc_key and self._snap_encoded_val is not None:
+                return self._snap_encoded_val
+
+        snap = self.get_library_snapshot(
+            watched_dirs,
+            aliases=aliases,
+            deduplicate_pairs=deduplicate_pairs,
+            fold_single_track_albums=fold_single_track_albums,
+        )
+        # Recompute ETag in case _version changed while building
+        etag = self.compute_library_etag(
+            watched_dirs,
+            aliases=aliases,
+            deduplicate_pairs=deduplicate_pairs,
+            fold_single_track_albums=fold_single_track_albums,
+        )
+        payload = {"ok": True, "library_version": self._version, **snap}
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=4)
+        enc_val = (etag, gz)
+        with self._lock:
+            self._snap_encoded_key = (self._version, etag)
+            self._snap_encoded_val = enc_val
+        return enc_val
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -895,7 +1097,7 @@ class LibraryIndex:
         with self._lock:
             if self._snap_cache_key == cache_key and self._snap_cache_val is not None:
                 return self._snap_cache_val
-            with self._connect() as conn:
+            with self._connect(readonly=True) as conn:
                 rows = conn.execute(
                     "SELECT * FROM tracks ORDER BY added_at DESC, album COLLATE NOCASE ASC, disc_number ASC, track_number ASC, title COLLATE NOCASE ASC"
                 ).fetchall()
@@ -1146,13 +1348,15 @@ class LibraryIndex:
             )
         albums.sort(key=lambda a: (a["name"].lower(), a["artist"].lower()))
 
-        # Detect near-duplicate album names sharing an artist (e.g. "Turbo Grafix 16" vs "Turbo Grafx 16")
+        # Detect near-duplicate album names sharing an artist (artist-inverted index avoids O(A^2) scans)
         album_merge_suggestions: list[dict[str, Any]] = []
         named_albums = [a for a in albums if a["name"].strip().lower() not in generic_album_buckets]
         alb_artist_sets: dict[str, set[str]] = {}
+        alb_norms: list[str] = []
+        artist_to_alb_indices: dict[str, list[int]] = defaultdict(list)
         tracks_by_id_local = {t["id"]: t for t in tracks}
         artist_canon_lookup: dict[str, str] = {}
-        for a in named_albums:
+        for idx_a, a in enumerate(named_albums):
             s = set()
             if a["artist"] and a["artist"] != "Unknown Artist":
                 s.add(a["artist"].lower())
@@ -1165,47 +1369,70 @@ class LibraryIndex:
                             s.add(an.lower())
                             artist_canon_lookup.setdefault(an.lower(), an)
             alb_artist_sets[a["id"]] = s
+            alb_norms.append(_norm_album(a["name"]))
+            for ak in s:
+                artist_to_alb_indices[ak].append(idx_a)
 
         seen_alb_pairs: set[tuple[str, str]] = set()
-        for i in range(len(named_albums)):
-            for j in range(i + 1, len(named_albums)):
-                a1, a2 = named_albums[i], named_albums[j]
-                shared = alb_artist_sets[a1["id"]] & alb_artist_sets[a2["id"]]
-                if not shared:
+        checked_idx_pairs: set[tuple[int, int]] = set()
+        for indices in artist_to_alb_indices.values():
+            n_idx = len(indices)
+            if n_idx < 2:
+                continue
+            for p in range(n_idx):
+                i = indices[p]
+                n1 = alb_norms[i]
+                if not n1:
                     continue
-                n1, n2 = _norm_album(a1["name"]), _norm_album(a2["name"])
-                if not n1 or not n2:
-                    continue
-                ratio = difflib.SequenceMatcher(None, n1, n2).ratio()
-                if ratio >= 0.84:
-                    pair = tuple(sorted([a1["id"], a2["id"]]))
-                    if pair in seen_alb_pairs:
+                len1 = len(n1)
+                a1 = named_albums[i]
+                for q in range(p + 1, n_idx):
+                    j = indices[q]
+                    ij = (i, j) if i < j else (j, i)
+                    if ij in checked_idx_pairs:
                         continue
-                    seen_alb_pairs.add(pair)
-                    ranked_pair = sorted(
-                        [a1, a2],
-                        key=lambda x: (x["track_count"], 1 if x["artist"].lower() in shared else 0, 1 if x["artwork_url"] else 0, 1 if x["year"] else 0, x["added_at"]),
-                        reverse=True,
-                    )
-                    keep, merge_src = ranked_pair[0], ranked_pair[1]
-                    shared_sorted = sorted(shared)
-                    target_art = (
-                        keep["artist"]
-                        if keep["artist"].lower() in shared
-                        else artist_canon_lookup.get(shared_sorted[0], keep["artist"])
-                    )
-                    album_merge_suggestions.append(
-                        {
-                            "source_album_id": merge_src["id"],
-                            "source_album_name": merge_src["name"],
-                            "target_album_id": keep["id"],
-                            "target_album_name": keep["name"],
-                            "target_artist": target_art,
-                            "track_ids": sorted(set(keep["track_ids"] + merge_src["track_ids"])),
-                            "artist_keys": shared_sorted,
-                            "similarity": round(ratio, 2),
-                        }
-                    )
+                    checked_idx_pairs.add(ij)
+                    n2 = alb_norms[j]
+                    if not n2:
+                        continue
+                    len2 = len(n2)
+                    # Mathematical upper bound on SequenceMatcher ratio: 2*min/(len1+len2)
+                    if (2.0 * min(len1, len2) / (len1 + len2)) < 0.84:
+                        continue
+                    a2 = named_albums[j]
+                    shared = alb_artist_sets[a1["id"]] & alb_artist_sets[a2["id"]]
+                    if not shared:
+                        continue
+                    ratio = difflib.SequenceMatcher(None, n1, n2).ratio()
+                    if ratio >= 0.84:
+                        pair = tuple(sorted([a1["id"], a2["id"]]))
+                        if pair in seen_alb_pairs:
+                            continue
+                        seen_alb_pairs.add(pair)
+                        ranked_pair = sorted(
+                            [a1, a2],
+                            key=lambda x: (x["track_count"], 1 if x["artist"].lower() in shared else 0, 1 if x["artwork_url"] else 0, 1 if x["year"] else 0, x["added_at"]),
+                            reverse=True,
+                        )
+                        keep, merge_src = ranked_pair[0], ranked_pair[1]
+                        shared_sorted = sorted(shared)
+                        target_art = (
+                            keep["artist"]
+                            if keep["artist"].lower() in shared
+                            else artist_canon_lookup.get(shared_sorted[0], keep["artist"])
+                        )
+                        album_merge_suggestions.append(
+                            {
+                                "source_album_id": merge_src["id"],
+                                "source_album_name": merge_src["name"],
+                                "target_album_id": keep["id"],
+                                "target_album_name": keep["name"],
+                                "target_artist": target_art,
+                                "track_ids": sorted(set(keep["track_ids"] + merge_src["track_ids"])),
+                                "artist_keys": shared_sorted,
+                                "similarity": round(ratio, 2),
+                            }
+                        )
 
         # Build Artists (index each track under EVERY individual artist so collabs like
         # "Alicia Keys, Kanye West, Travis Scott" appear under all 3 artists AND in dropdowns!)
@@ -1253,6 +1480,22 @@ class LibraryIndex:
             if (alb.get("artist") or "").strip()
         }
 
+        # Single os.scandir() pass for portrait mtimes (eliminates 2k-6k per-artist NTFS stat syscalls)
+        portrait_mtimes: dict[str, int] = {}
+        if ART_CACHE_DIR.is_dir():
+            try:
+                with os.scandir(ART_CACHE_DIR) as it:
+                    for entry in it:
+                        if entry.name.startswith("artist-") and entry.is_file(follow_symlinks=False):
+                            try:
+                                st_p = entry.stat(follow_symlinks=False)
+                                if st_p.st_size > 0:
+                                    portrait_mtimes[entry.name] = st_p.st_mtime_ns
+                            except OSError:
+                                continue
+            except OSError:
+                pass
+
         artists = []
         for art_k, items in artist_groups.items():
             counts = artist_name_counts[art_k]
@@ -1260,8 +1503,9 @@ class LibraryIndex:
             artwork = next((x["artwork_url"] for x in items if x["artwork_url"]), None)
             portrait_url = None
             if canon_name and canon_name != "Unknown Artist":
-                pfile = get_artist_portrait_path(canon_name)
-                ver = str(pfile.stat().st_mtime_ns) if pfile.exists() else "auto"
+                pname = get_artist_portrait_path(canon_name).name
+                mt = portrait_mtimes.get(pname)
+                ver = str(mt) if mt is not None else "auto"
                 portrait_url = f"/api/artist-artwork/{quote(canon_name, safe='')}?v={ver}"
             distinct_albums = sorted({x["album"] for x in items if x["album"] and x["album"].strip().lower() not in loose_single_buckets})
             album_ids = sorted({track_to_album_id[x["id"]] for x in items if x["id"] in track_to_album_id})
@@ -1610,18 +1854,31 @@ class LibraryIndex:
         with self._lock:
             if self._pair_map_version == self._version:
                 return self._pair_map.get(track_id)
-            with self._connect() as conn:
-                rows = conn.execute("SELECT * FROM tracks").fetchall()
+            with self._connect(readonly=True) as conn:
+                target_row = conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+                if not target_row:
+                    return None
+                dur = float(target_row["duration"] or 0)
+                if dur > 0:
+                    rows = conn.execute(
+                        "SELECT * FROM tracks WHERE id = ? OR (duration BETWEEN ? AND ?)",
+                        (track_id, dur - 3.5, dur + 3.5),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM tracks WHERE id = ? OR title = ? COLLATE NOCASE OR duration <= 0",
+                        (track_id, target_row["title"]),
+                    ).fetchall()
+            if len(rows) < 2:
+                return None
             aliases = cfg.get("artist_aliases") or {}
-            raw_tracks = [self._row_to_dict(r) for r in rows]
-            for t in raw_tracks:
+            cand_tracks = [self._row_to_dict(r) for r in rows]
+            for t in cand_tracks:
                 t["primary_artist"] = extract_primary_artist(
                     t.get("artist", ""), t.get("album_artist", ""), aliases
                 )
-            _, pair_map, _ = _pair_tracks_lossless_and_native(raw_tracks)
-            self._pair_map = pair_map
-            self._pair_map_version = self._version
-            return pair_map.get(track_id)
+            _, local_pair_map, _ = _pair_tracks_lossless_and_native(cand_tracks)
+            return local_pair_map.get(track_id)
 
     def update_track(
         self,
@@ -1747,29 +2004,46 @@ class LibraryIndex:
         has_explicit_art = bool((artwork_url or "").strip() or (artwork_base64 or "").strip())
         affected_albums: dict[str, tuple[str, str, str]] = {}  # norm_key -> (album_name, artist_hint, sample_tid)
 
-        for idx, tid in enumerate(track_ids, start=1):
+        # Prepare shared batch artwork ONCE instead of downloading/cropping separately for every track
+        shared_art_path: Path | None = None
+        if has_explicit_art and len(track_ids) > 1:
             try:
-                per_track_tags = dict(tags)
-                if tags.get("auto_track_numbers"):
-                    per_track_tags["track_number"] = idx
-                res = self.update_track(
-                    tid,
-                    tags=per_track_tags,
+                shared_art_path = _prepare_artwork_file(
                     artwork_url=artwork_url,
                     artwork_base64=artwork_base64,
                     fallback_artwork_url=fallback_artwork_url,
-                    propagate_album_art=False,
                 )
-                updated_tracks.append(res)
-                alb = (res.get("album") or "").strip()
-                if not is_single_album(alb):
-                    affected_albums[_norm_album_key(alb) or alb.lower()] = (
-                        alb,
-                        res.get("album_artist") or res.get("artist") or "",
-                        res["id"],
+            except Exception:
+                shared_art_path = None
+
+        try:
+            for idx, tid in enumerate(track_ids, start=1):
+                try:
+                    per_track_tags = dict(tags)
+                    if tags.get("auto_track_numbers"):
+                        per_track_tags["track_number"] = idx
+                    res = self.update_track(
+                        tid,
+                        tags=per_track_tags,
+                        artwork_url=None if shared_art_path else artwork_url,
+                        artwork_base64=None if shared_art_path else artwork_base64,
+                        fallback_artwork_url=None if shared_art_path else fallback_artwork_url,
+                        artwork_path=shared_art_path,
+                        propagate_album_art=False,
                     )
-            except Exception as exc:
-                errors.append({"id": tid, "error": str(exc)})
+                    updated_tracks.append(res)
+                    alb = (res.get("album") or "").strip()
+                    if not is_single_album(alb):
+                        affected_albums[_norm_album_key(alb) or alb.lower()] = (
+                            alb,
+                            res.get("album_artist") or res.get("artist") or "",
+                            res["id"],
+                        )
+                except Exception as exc:
+                    errors.append({"id": tid, "error": str(exc)})
+        finally:
+            if shared_art_path and shared_art_path.exists():
+                shared_art_path.unlink(missing_ok=True)
 
         # Propagate explicit new artwork once to any remaining sibling tracks in affected non-single albums
         if has_explicit_art and affected_albums:
@@ -2160,11 +2434,11 @@ class LibraryIndex:
             return False
         return reveal_in_file_manager(path)
 
-    def get_artwork_file(self, track_id: str) -> Path | None:
-        track = self.get_track(track_id)
-        if not track:
+    def get_artwork_file(self, track_id: str, track: dict[str, Any] | None = None) -> Path | None:
+        tr = track if track is not None else self.get_track(track_id)
+        if not tr:
             return None
-        return extract_embedded_artwork(track["path"], track["id"], track["mtime_ns"])
+        return extract_embedded_artwork(tr["path"], tr["id"], tr["mtime_ns"])
 
     def merge_albums(
         self,
@@ -2344,10 +2618,22 @@ class LibraryIndex:
 
         indexed_tracks: list[dict[str, Any]] = []
         if imported_paths:
+            # Run ffprobe outside self._lock concurrently so HTTP reads never stall during batch imports
+            def _probe_imported(p: Path) -> tuple[Path, dict[str, Any] | None, str | None]:
+                try:
+                    return p, probe_audio_file(p), None
+                except Exception as exc:
+                    return p, None, str(exc)
+
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(imported_paths)))) as pool:
+                probed_imported = list(pool.map(_probe_imported, imported_paths))
+
             with self._lock, self._connect() as conn:
-                for p in imported_paths:
+                for p, info, err_msg in probed_imported:
+                    if err_msg or not info:
+                        errors.append({"path": str(p), "error": err_msg or "Failed to probe audio"})
+                        continue
                     try:
-                        info = probe_audio_file(p)
                         tid = self._upsert_track(conn, info)
                         info["id"] = tid
                         indexed_tracks.append(info)
